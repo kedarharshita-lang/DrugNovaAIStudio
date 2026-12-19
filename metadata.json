@@ -1,0 +1,6 @@
+{
+  "name": "DrugNova",
+  "description": "AI-assisted drug repurposing research platform integrating Open Targets, ChEMBL, PubMed, and Gemini evidence synthesis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
