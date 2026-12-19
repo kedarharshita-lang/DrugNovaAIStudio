@@ -1,16 +1,24 @@
 /**
  * Server-side Gemini AI synthesis service using @google/genai Interactions API.
  *
- * Scientific integrity guardrail:
- * Gemini ONLY interprets retrieved biological data from Open Targets, ChEMBL,
- * and PubMed. It must never invent genes, mechanisms, citations, or efficacy claims.
+ * Enforces a strict structured JSON schema with four citation-linked sections
+ * (summaryClaims, contradictoryEvidence, missingEvidence, researchRecommendations)
+ * alongside concise per-candidate interpretations, and runs a post-validation
+ * guard stripping any citation ID not present in the retrieved run payload.
  */
 
 import { GoogleGenAI } from '@google/genai';
 import { config } from '../config.ts';
 import { logger } from '../logger.ts';
+import { formatInteractionLabel } from '../../shared/interactionLabels.ts';
+import {
+  validateAndSanitizeSynthesis,
+  type RawEvidenceLinkedSynthesis,
+} from './citationValidationService.ts';
 import type {
+  BiologicalTarget,
   DiseaseProfile,
+  EvidenceLinkedSynthesis,
   GeminiCandidateInterpretation,
   RepurposingCandidate,
 } from '../../shared/types.ts';
@@ -33,6 +41,7 @@ function getGeminiClient(): GoogleGenAI | null {
 export interface GeminiSynthesisOutput {
   overview: string;
   scientificCaveats: string[];
+  evidenceLinkedSynthesis: EvidenceLinkedSynthesis;
   candidateInterpretations: Record<string, GeminiCandidateInterpretation>;
 }
 
@@ -50,6 +59,96 @@ const SYNTHESIS_SCHEMA = {
       description:
         '3 to 4 concrete methodological caveats or translational risks grounded strictly in the retrieved dataset.',
     },
+    summaryClaims: {
+      type: 'array',
+      description:
+        '3 to 5 high-signal evidence-backed summary claims grounded strictly in retrieved IDs.',
+      items: {
+        type: 'object',
+        properties: {
+          claim: {
+            type: 'string',
+            description: 'Concise factual synthesis claim grounded in retrieved records.',
+          },
+          citations: {
+            type: 'array',
+            items: { type: 'string' },
+            description:
+              'Exact retrieved IDs supporting this claim (e.g., ENSG..., CHEMBL..., PMID:..., MONDO:..., EFO:...).',
+          },
+        },
+        required: ['claim', 'citations'],
+      },
+    },
+    contradictoryEvidence: {
+      type: 'array',
+      description:
+        '1 to 4 conflicts, safety vs efficacy tensions, market withdrawals, or single-modality discrepancies observed in the retrieved data.',
+      items: {
+        type: 'object',
+        properties: {
+          topic: {
+            type: 'string',
+            description: 'Short title for the discrepancy or tension.',
+          },
+          conflict: {
+            type: 'string',
+            description:
+              'Concise explanation of the conflicting evidence (e.g., clinical precedent vs market withdrawal, or high target rank vs lack of genetic evidence).',
+          },
+          citations: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Exact retrieved IDs documenting this conflict.',
+          },
+        },
+        required: ['topic', 'conflict', 'citations'],
+      },
+    },
+    missingEvidence: {
+      type: 'array',
+      description:
+        '2 to 4 concrete translational, genetic, assay, or clinical evidence gaps observed across retrieved targets and candidates.',
+      items: {
+        type: 'object',
+        properties: {
+          gap: {
+            type: 'string',
+            description: 'Specific missing evidence item grounded in the retrieved dataset.',
+          },
+          citations: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Exact retrieved IDs to which this gap applies.',
+          },
+        },
+        required: ['gap', 'citations'],
+      },
+    },
+    researchRecommendations: {
+      type: 'array',
+      description:
+        '2 to 4 actionable next-step experimental or literature appraisal recommendations grounded in retrieved records.',
+      items: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            description: 'Concrete next-step research or validation action.',
+          },
+          rationale: {
+            type: 'string',
+            description: '1-2 sentence rationale citing retrieved gaps, tiers, or safety flags.',
+          },
+          citations: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Exact retrieved IDs relevant to this recommendation.',
+          },
+        },
+        required: ['action', 'rationale', 'citations'],
+      },
+    },
     candidates: {
       type: 'array',
       items: {
@@ -62,12 +161,12 @@ const SYNTHESIS_SCHEMA = {
           mechanisticRationale: {
             type: 'string',
             description:
-              '1-2 sentence explanation of how the established ChEMBL drug-target mechanism connects to the Open Targets disease-associated target and pathways.',
+              '1-2 sentence explanation of how the retrieved ChEMBL mechanism(s) connect to the Open Targets disease-associated target(s) and pathways, respecting each edge interactionLabel.',
           },
           evidenceSynthesis: {
             type: 'string',
             description:
-              '1-2 sentence interpretation distinguishing established drug-target binding, target-disease association, and direct PubMed literature support.',
+              '1-2 sentence interpretation distinguishing curated drug-target mechanism provenance (never claiming direct binding unless sourceType is direct_binding_assay), target-disease association, and direct PubMed literature support.',
           },
           keyUncertainties: {
             type: 'string',
@@ -84,27 +183,38 @@ const SYNTHESIS_SCHEMA = {
       },
     },
   },
-  required: ['overview', 'scientificCaveats', 'candidates'],
+  required: [
+    'overview',
+    'scientificCaveats',
+    'summaryClaims',
+    'contradictoryEvidence',
+    'missingEvidence',
+    'researchRecommendations',
+    'candidates',
+  ],
 } as const;
 
 const SYSTEM_INSTRUCTION = `You are a cautious translational pharmacology analyst assisting DrugNova, an evidence-grounded drug repurposing research platform.
 
-STRICT SCIENTIFIC INTEGRITY RULES:
+STRICT SCIENTIFIC INTEGRITY & CITATION RULES:
 1. Interpret ONLY the retrieved Open Targets, ChEMBL, and PubMed evidence provided in the prompt JSON.
-2. NEVER invent genes, pathways, mechanisms of action, clinical trial outcomes, PubMed IDs, authors, or numerical evidence scores.
-3. Explicitly distinguish three separate layers of evidence:
-   (a) Established drug-target pharmacology (from ChEMBL),
-   (b) Biological target-disease association (from Open Targets),
-   (c) Published literature linking the drug to the disease (from PubMed).
-4. NEVER frame a drug-target interaction alone as proof of clinical efficacy in the target disease.
-5. Clearly surface safety considerations (such as black box warnings, withdrawn status, or lack of direct disease literature) whenever present in the input data.
-6. Write in crisp, objective biomedical research prose.`;
+2. NEVER invent genes, pathways, mechanisms of action, binding assays, clinical trial outcomes, PubMed IDs, ChEMBL IDs, Ensembl IDs, ontology IDs, or numerical evidence scores.
+3. CITATION GROUNDING RULE: Every item in summaryClaims, contradictoryEvidence, missingEvidence, and researchRecommendations MUST populate citations[] ONLY with exact IDs copied verbatim from the input JSON using canonical prefixes: ENSG..., CHEMBL..., PMID:..., MONDO:..., or EFO:.... Never emit an ID not present in the input payload.
+4. Explicitly distinguish three separate layers of evidence:
+   (a) Established drug-target mechanism provenance (from ChEMBL, respecting each edge's interactionLabel),
+   (b) Biological target-disease association (from Open Targets and its 6-dimension evidenceProfile),
+   (c) Published literature linking the drug to the disease (from PubMed, distinguishing raw hits from classified direct disease-relevant records).
+5. INTERACTION TERMINOLOGY RULE: NEVER describe a drug-target edge as "direct binding" unless its sourceType is strictly "direct_binding_assay" ("Direct binding (assay-verified)"). Edges with sourceType "curated_mechanism_of_action" must be described accurately as curated ChEMBL mechanisms of action (MoA), not assay-verified binding.
+6. Respect the deterministic pre-Gemini candidateAssessment tier (existing_treatment, previously_investigated, mechanistic_repurposing_hypothesis, exploratory_preclinical) and safety flags (withdrawnFlag, blackBoxWarning, safety_or_adverse_event PMIDs).
+7. NEVER frame a drug-target interaction alone as proof of clinical efficacy in the target disease.
+8. Write in crisp, objective biomedical research prose.`;
 
 /**
- * Generates grounded Gemini interpretations for the compiled repurposing report.
+ * Generates citation-validated Gemini interpretations for the compiled repurposing report.
  */
 export async function synthesizeRepurposingEvidence(params: {
   disease: DiseaseProfile;
+  targets: BiologicalTarget[];
   candidates: RepurposingCandidate[];
 }): Promise<GeminiSynthesisOutput> {
   const ai = getGeminiClient();
@@ -119,11 +229,36 @@ export async function synthesizeRepurposingEvidence(params: {
     disease: {
       requestedName: params.disease.requestedName,
       resolvedName: params.disease.resolvedName,
-      primaryId: params.disease.primaryId,
-      efoId: params.disease.efoId ?? null,
-      mondoId: params.disease.mondoId ?? null,
+      primaryId: params.disease.primaryId.replace('_', ':'),
+      efoId: params.disease.efoId ? params.disease.efoId.replace('_', ':') : null,
+      mondoId: params.disease.mondoId ? params.disease.mondoId.replace('_', ':') : null,
       totalAssociatedTargets: params.disease.totalAssociatedTargets,
+      ontologyResolution: {
+        primaryId: params.disease.ontologyResolution.primaryId.replace('_', ':'),
+        primaryLabel: params.disease.ontologyResolution.primaryLabel,
+        primaryAssociationCount: params.disease.ontologyResolution.primaryAssociationCount,
+        crossRefs: params.disease.ontologyResolution.crossRefs.map((ref) => ({
+          id: ref.id.replace('_', ':'),
+          label: ref.label,
+          associationCount: ref.associationCount,
+          relation: ref.relation,
+        })),
+        selectionReason: params.disease.ontologyResolution.selectionReason,
+      },
     },
+    targets: params.targets.map((t) => ({
+      ensemblId: t.ensemblId,
+      symbol: t.approvedSymbol,
+      rank: t.associationRank,
+      evidenceProfile: {
+        genetic: t.evidenceProfile.geneticEvidence.label,
+        molecular: t.evidenceProfile.molecularEvidence.label,
+        pathway: t.evidenceProfile.pathwayRelevance.label,
+        clinicalPrecedent: t.evidenceProfile.clinicalPrecedent.label,
+        tractability: t.evidenceProfile.tractability.label,
+        diversity: t.evidenceProfile.evidenceDiversity.label,
+      },
+    })),
     candidates: params.candidates.map((c) => ({
       moleculeChemblId: c.moleculeChemblId,
       drugName: c.drugName,
@@ -133,26 +268,40 @@ export async function synthesizeRepurposingEvidence(params: {
       blackBoxWarning: c.blackBoxWarning,
       withdrawnFlag: c.withdrawnFlag,
       withdrawnReason: c.withdrawnReason,
-      establishedMechanism: {
-        targetSymbol: c.mechanism.targetSymbol,
-        targetPrefName: c.mechanism.targetPrefName,
-        mechanismOfAction: c.mechanism.mechanismOfAction,
-        actionType: c.mechanism.actionType,
-      },
+      deterministicTier: c.candidateAssessment.tier,
+      tierRationale: c.candidateAssessment.tierRationale,
+      availabilityChecklist: c.candidateAssessment.evidenceChecklist.map((item) => ({
+        row: item.label,
+        status: item.status,
+      })),
+      targetCount: c.targetCount,
+      mechanismCount: c.mechanismCount,
+      edges: c.edges.map((e) => ({
+        edgeId: e.edgeId,
+        targetSymbol: e.targetSymbol,
+        targetEnsg: e.targetEnsg,
+        targetChemblId: e.targetChemblId,
+        sourceType: e.sourceType,
+        interactionLabel: formatInteractionLabel(e),
+        mechanismOfAction: e.mechanismOfAction,
+        actionType: e.actionType,
+        chemblIndirectFlag: e.directInteraction === false,
+      })),
       knownIndications: c.knownIndications
         .map((i) => i.efoTerm || i.meshHeading)
         .filter(Boolean)
         .slice(0, 5),
-      targetDiseaseEvidence: {
-        evidenceDatatypes: c.targetDiseaseContext.evidenceDatatypes,
-        pathways: c.targetDiseaseContext.pathways.slice(0, 4),
-      },
       pubmedEvidence: {
-        totalDirectDrugDiseaseHits: c.literature.totalDrugDiseaseHits,
-        retrievedTitles: c.literature.retrievedReferences.map((r) => ({
-          pmid: r.pmid,
-          year: r.pubDate,
+        rawDrugDiseaseHits: c.literature.totalDrugDiseaseHits,
+        directDiseaseRelevantCount: c.literature.directDiseaseRelevantCount,
+        offDiseaseCount: c.literature.offDiseaseCount,
+        classifiedRecords: c.literature.classifiedRecords.map((r) => ({
+          citationId: `PMID:${r.pmid}`,
+          year: r.year,
           scope: r.queryScope,
+          diseaseMatch: r.diseaseMatch,
+          evidenceClass: r.evidenceClass,
+          rationale: r.rationale,
           title: r.title,
         })),
       },
@@ -165,15 +314,16 @@ export async function synthesizeRepurposingEvidence(params: {
     })),
   };
 
-  const prompt = `Analyze the following retrieved biomedical records for ${params.disease.resolvedName} (${params.disease.primaryId}) and return a structured JSON interpretation strictly grounded in these records:\n\n${JSON.stringify(
+  const prompt = `Analyze the following retrieved biomedical records for ${params.disease.resolvedName} (${params.disease.primaryId.replace('_', ':')}) and return a structured JSON interpretation strictly grounded in these records. Every citation in summaryClaims, contradictoryEvidence, missingEvidence, and researchRecommendations must copy exact IDs from this JSON:\n\n${JSON.stringify(
     compactEvidence,
     null,
     2
   )}`;
 
-  logger.info('geminiService', 'Calling Gemini Interactions API for evidence synthesis', {
+  logger.info('geminiService', 'Calling Gemini Interactions API for evidence-linked synthesis', {
     model: config.gemini.model,
     candidateCount: params.candidates.length,
+    targetCount: params.targets.length,
   });
 
   const interaction = await ai.interactions.create({
@@ -196,7 +346,7 @@ export async function synthesizeRepurposingEvidence(params: {
     throw new Error('Gemini returned an empty synthesis response.');
   }
 
-  const parsed = JSON.parse(rawText) as {
+  const parsed = JSON.parse(rawText) as RawEvidenceLinkedSynthesis & {
     overview: string;
     scientificCaveats: string[];
     candidates: Array<{
@@ -206,6 +356,27 @@ export async function synthesizeRepurposingEvidence(params: {
       keyUncertainties: string;
     }>;
   };
+
+  // Run post-validation citation guard against the retrieved run payload
+  const evidenceLinkedSynthesis = validateAndSanitizeSynthesis({
+    raw: parsed,
+    disease: params.disease,
+    targets: params.targets,
+    candidates: params.candidates,
+  });
+
+  if (evidenceLinkedSynthesis.validation.strippedUngroundedCitations.length > 0) {
+    logger.warn(
+      'geminiService',
+      'Post-validation guard stripped ungrounded citation IDs from Gemini synthesis',
+      {
+        strippedCount:
+          evidenceLinkedSynthesis.validation.strippedUngroundedCitations.length,
+        strippedIds:
+          evidenceLinkedSynthesis.validation.strippedUngroundedCitations,
+      }
+    );
+  }
 
   const candidateInterpretations: Record<string, GeminiCandidateInterpretation> = {};
   for (const item of parsed.candidates ?? []) {
@@ -221,6 +392,7 @@ export async function synthesizeRepurposingEvidence(params: {
   return {
     overview: parsed.overview || '',
     scientificCaveats: Array.isArray(parsed.scientificCaveats) ? parsed.scientificCaveats : [],
+    evidenceLinkedSynthesis,
     candidateInterpretations,
   };
 }

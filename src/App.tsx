@@ -1,25 +1,55 @@
 /**
  * DrugNova main application shell.
  *
- * Coordinates disease selection (pre-filled with Sickle Cell Anemia:
- * MONDO_0011382 / EFO_0700066), live SSE 4-stage sequential workflow progress,
- * and structured results visualization with explicit loading, empty, and error states.
+ * Renders six focused, Open Targets-style views while sharing active disease
+ * parameters, live SSE 4-stage workflow progress, and analysis report state:
+ *   - Workspace: Capsule-nova hero search, compact pipeline status, executive
+ *     summary, and jump-link summary cards (no stacked full tables)
+ *   - Workflow: Connected 4-stage stepper + detailed stage execution log
+ *   - Candidates: Deterministic 4-tier filterable drug candidate cards
+ *   - Targets & Pathways: 6-dimension target evidence profiles & Reactome chips
+ *   - Network: Interactive tripartite Disease -> Target -> Drug graph
+ *   - Provenance: Ontology resolution + external API audit trail
  */
 
-import { useEffect, useRef, useState } from 'react';
-import { AlertCircle, Loader2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowRight,
+  Loader2,
+  Play,
+} from 'lucide-react';
 import type {
   AgentStageProgress,
   AnalysisReport,
+  CandidatePriorityTier,
 } from '../shared/types.ts';
 import {
   fetchDiseasePresets,
   runAnalysisStream,
   type DiseasePresetOption,
 } from './services/apiClient.ts';
+import {
+  clearRunHistory,
+  deleteRunFromHistory,
+  downloadRunExportJson,
+  loadRunHistoryIndex,
+  loadSavedReport,
+  saveRunToHistory,
+  type SavedRunSummary,
+} from './services/reportPersistence.ts';
 import { DiseaseSearchPanel } from './components/DiseaseSearchPanel.tsx';
-import { Header } from './components/Header.tsx';
-import { ResultsDashboard } from './components/ResultsDashboard.tsx';
+import { EvidenceNetworkView } from './components/EvidenceNetworkView.tsx';
+import { ExecutiveSummaryPanel } from './components/ExecutiveSummaryPanel.tsx';
+import { Header, type AppViewId } from './components/Header.tsx';
+import {
+  CandidatesScreenView,
+  ProvenanceScreenView,
+  type TierFilter,
+} from './components/ResultsDashboard.tsx';
+import { RunHistoryMenu } from './components/RunHistoryMenu.tsx';
+import { TargetLandscapeSection } from './components/TargetLandscapeSection.tsx';
 import { WorkflowProgress } from './components/WorkflowProgress.tsx';
 
 const DEFAULT_DISEASE = {
@@ -64,6 +94,82 @@ const INITIAL_STAGES: AgentStageProgress[] = [
   },
 ];
 
+const VIEW_LABELS: Record<AppViewId, string> = {
+  workspace: 'Workspace',
+  workflow: 'Workflow',
+  candidates: 'Candidates',
+  targets: 'Targets & Pathways',
+  network: 'Network',
+  provenance: 'Provenance',
+};
+
+function EmptyViewState({
+  viewTitle,
+  description,
+  diseaseName,
+  isRunning,
+  onRunAnalysis,
+  onGoWorkspace,
+}: {
+  viewTitle: string;
+  description: string;
+  diseaseName: string;
+  isRunning: boolean;
+  onRunAnalysis: () => void;
+  onGoWorkspace: () => void;
+}) {
+  if (isRunning) {
+    return (
+      <div className="rounded-xl border border-slate-200 bg-white p-10 flex flex-col items-center justify-center text-center gap-3">
+        <Loader2
+          className="h-6 w-6 animate-spin text-cyan-700"
+          aria-hidden="true"
+        />
+        <div className="space-y-1">
+          <p className="font-display text-sm font-semibold text-slate-900">
+            Retrieving live evidence for {diseaseName}
+          </p>
+          <p className="max-w-md text-xs leading-relaxed text-slate-500">
+            The {viewTitle} screen will populate automatically as soon as the
+            sequential 4-stage pipeline completes.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-xl border border-slate-200 bg-white p-10 text-center space-y-3">
+      <h2 className="font-display text-base font-semibold text-slate-900">
+        No {viewTitle.toLowerCase()} loaded yet
+      </h2>
+      <p className="mx-auto max-w-lg text-xs leading-relaxed text-slate-500">
+        {description}
+      </p>
+      <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
+        <button
+          type="button"
+          onClick={onRunAnalysis}
+          className="inline-flex items-center gap-2 rounded-lg bg-[#082F49] px-4 py-2 text-xs font-semibold text-white hover:bg-[#0E7490] transition-colors cursor-pointer"
+        >
+          <Play
+            className="h-3 w-3 fill-current text-amber-400"
+            aria-hidden="true"
+          />
+          <span>Run Analysis for {diseaseName}</span>
+        </button>
+        <button
+          type="button"
+          onClick={onGoWorkspace}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
+        >
+          <span>Change disease in Workspace</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [presets, setPresets] = useState<DiseasePresetOption[]>([]);
   const [diseaseName, setDiseaseName] = useState(DEFAULT_DISEASE.diseaseName);
@@ -78,6 +184,16 @@ export default function App() {
   const [report, setReport] = useState<AnalysisReport | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const [activeView, setActiveView] = useState<AppViewId>('workspace');
+  const [highlightedTargetEnsg, setHighlightedTargetEnsg] = useState<
+    string | null
+  >(null);
+  const [candidateTierPreset, setCandidateTierPreset] =
+    useState<TierFilter>('all');
+  const [runHistory, setRunHistory] = useState<SavedRunSummary[]>(() =>
+    loadRunHistoryIndex()
+  );
+
   const abortControllerRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -91,6 +207,35 @@ export default function App() {
       abortControllerRef.current?.abort();
     };
   }, []);
+
+  // Scroll to highlighted target card when jumping to Targets & Pathways
+  useEffect(() => {
+    if (activeView !== 'targets' || !highlightedTargetEnsg) return;
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(
+        `target-profile-${highlightedTargetEnsg}`
+      );
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [activeView, highlightedTargetEnsg]);
+
+  const navigateToView = (view: AppViewId) => {
+    setActiveView(view);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleInspectTargetProfile = (ensemblId: string) => {
+    setHighlightedTargetEnsg(ensemblId);
+    setActiveView('targets');
+  };
+
+  const handleInspectCandidates = (tier?: CandidatePriorityTier) => {
+    setCandidateTierPreset(tier ?? 'all');
+    navigateToView('candidates');
+  };
 
   const handleSelectDisease = (selection: {
     diseaseName: string;
@@ -107,7 +252,6 @@ export default function App() {
 
   const handleChangeDiseaseName = (value: string) => {
     setDiseaseName(value);
-    // Clear pre-bound ontology IDs when researcher types a custom disease name
     if (
       value.trim().toLowerCase() !== DEFAULT_DISEASE.diseaseName.toLowerCase()
     ) {
@@ -129,12 +273,16 @@ export default function App() {
     setStages(INITIAL_STAGES);
     setReport(null);
     setErrorMessage(null);
+    setHighlightedTargetEnsg(null);
+    setCandidateTierPreset('all');
+    setActiveView('workspace');
   };
 
   const handleRunAnalysis = async () => {
     const trimmedName = diseaseName.trim();
     if (trimmedName.length < 2) {
       setErrorMessage('Please enter a disease name before starting an analysis.');
+      setActiveView('workspace');
       return;
     }
 
@@ -145,6 +293,8 @@ export default function App() {
     setIsRunning(true);
     setErrorMessage(null);
     setReport(null);
+    setHighlightedTargetEnsg(null);
+    setCandidateTierPreset('all');
     setStages(INITIAL_STAGES);
 
     try {
@@ -171,6 +321,7 @@ export default function App() {
 
       setReport(completedReport);
       setStages(completedReport.stages);
+      setRunHistory(saveRunToHistory(completedReport));
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
         return;
@@ -185,143 +336,647 @@ export default function App() {
     }
   };
 
-  const handleNavigateSection = (sectionId: string) => {
-    const target = document.getElementById(sectionId);
-    if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const handleSelectHistoryRun = (summary: SavedRunSummary) => {
+    const saved = loadSavedReport(summary.storageKey);
+    if (!saved) {
+      setRunHistory(deleteRunFromHistory(summary.storageKey));
+      return;
     }
+    abortControllerRef.current?.abort();
+    setIsRunning(false);
+    setErrorMessage(null);
+    setDiseaseName(saved.disease.requestedName || saved.disease.resolvedName);
+    setPrimaryId(saved.disease.ontologyResolution.primaryId);
+    setEfoId(saved.disease.efoId ?? '');
+    setMondoId(saved.disease.mondoId ?? '');
+    setReport(saved);
+    setStages(saved.stages);
+    setHighlightedTargetEnsg(null);
+    setCandidateTierPreset('all');
   };
+
+  const handleDeleteHistoryRun = (storageKey: string) => {
+    setRunHistory(deleteRunFromHistory(storageKey));
+  };
+
+  const handleClearHistory = () => {
+    setRunHistory(clearRunHistory());
+  };
+
+  const handleExportJson = () => {
+    if (!report) return;
+    downloadRunExportJson(report);
+  };
+
+  const handlePrintPdf = () => {
+    window.print();
+  };
+
+  const workspaceJumpMetrics = useMemo(() => {
+    if (!report) return null;
+    const totalEdges = report.candidates.reduce(
+      (sum, c) => sum + c.edges.length,
+      0
+    );
+    const safetyFlaggedCount = report.candidates.filter(
+      (c) => c.blackBoxWarning || c.withdrawnFlag
+    ).length;
+    const totalStageDurationMs = report.stages.reduce(
+      (sum, s) => sum + (s.durationMs ?? 0),
+      0
+    );
+    const verifiedAudits = report.audits.filter(
+      (a) => a.status === 'ok'
+    ).length;
+
+    return {
+      totalEdges,
+      safetyFlaggedCount,
+      totalStageDurationSec: (totalStageDurationMs / 1000).toFixed(1),
+      verifiedAudits,
+    };
+  }, [report]);
+
+  const activePrimaryBadge =
+    report?.disease.ontologyResolution.primaryId ||
+    mondoId ||
+    efoId ||
+    primaryId ||
+    'Auto-resolve';
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
       <Header
         isRunning={isRunning}
         hasReport={Boolean(report)}
+        activeView={activeView}
+        counts={
+          report
+            ? {
+                candidates: report.candidates.length,
+                targets: report.targets.length,
+                audits: report.audits.length,
+              }
+            : undefined
+        }
         onRunAnalysis={handleRunAnalysis}
-        onNavigateSection={handleNavigateSection}
+        onSelectView={navigateToView}
+        onExportJson={handleExportJson}
+        onPrintPdf={handlePrintPdf}
       />
 
       <main className="flex-1">
-        <DiseaseSearchPanel
-          diseaseName={diseaseName}
-          primaryId={primaryId}
-          efoId={efoId}
-          mondoId={mondoId}
-          maxTargets={maxTargets}
-          maxCandidates={maxCandidates}
-          presets={presets}
-          isRunning={isRunning}
-          onSelectDisease={handleSelectDisease}
-          onChangeDiseaseName={handleChangeDiseaseName}
-          onChangeMaxTargets={setMaxTargets}
-          onChangeMaxCandidates={setMaxCandidates}
-          onRunAnalysis={handleRunAnalysis}
-          onResetDefault={handleResetDefault}
-        />
+        {/* Shared Active Disease Context Strip on focused non-Workspace screens */}
+        {activeView !== 'workspace' && (
+          <div className="border-b border-slate-200 bg-white">
+            <div className="mx-auto flex max-w-[1360px] flex-wrap items-center justify-between gap-3 px-6 py-3 text-xs">
+              <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                <span className="font-display text-sm font-semibold text-slate-900">
+                  {VIEW_LABELS[activeView]}
+                </span>
+                <span className="text-slate-300" aria-hidden="true">
+                  /
+                </span>
+                <span className="font-medium text-slate-700 truncate">
+                  {report?.disease.resolvedName ?? diseaseName}
+                </span>
+                <span className="inline-flex items-center rounded-full border border-cyan-200/80 bg-cyan-50 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-900">
+                  {activePrimaryBadge}
+                </span>
+                {isRunning && (
+                  <span className="inline-flex items-center gap-1 font-medium text-blue-700">
+                    <Loader2
+                      className="h-3 w-3 animate-spin"
+                      aria-hidden="true"
+                    />
+                    <span>Running pipeline</span>
+                  </span>
+                )}
+              </div>
 
-        <WorkflowProgress stages={stages} isRunning={isRunning} />
+              <button
+                type="button"
+                onClick={() => navigateToView('workspace')}
+                className="inline-flex items-center gap-1 font-medium text-sky-800 hover:text-sky-950 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <span>Switch disease in Workspace</span>
+                <ArrowRight className="h-3 w-3" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        )}
 
-        {/* Error state */}
-        {errorMessage && (
-          <section
-            role="alert"
-            className="mx-auto max-w-[1360px] px-6 pt-6"
-          >
-            <div className="flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50/80 p-5 text-sm text-rose-900">
-              <AlertCircle
-                className="mt-0.5 h-5 w-5 shrink-0 text-rose-700"
-                aria-hidden="true"
+        {/* SCREEN 1: WORKSPACE (Hero + Compact Pipeline + Executive Summary + Jump-Link Cards) */}
+        {activeView === 'workspace' && (
+          <>
+            <DiseaseSearchPanel
+              diseaseName={diseaseName}
+              primaryId={primaryId}
+              efoId={efoId}
+              mondoId={mondoId}
+              maxTargets={maxTargets}
+              maxCandidates={maxCandidates}
+              presets={presets}
+              isRunning={isRunning}
+              onSelectDisease={handleSelectDisease}
+              onChangeDiseaseName={handleChangeDiseaseName}
+              onChangeMaxTargets={setMaxTargets}
+              onChangeMaxCandidates={setMaxCandidates}
+              onRunAnalysis={handleRunAnalysis}
+              onResetDefault={handleResetDefault}
+            />
+
+            <div className="mx-auto max-w-[1360px] px-6 py-7 space-y-7">
+              {/* Saved Analysis History Quick Bar (instant switching without re-querying APIs) */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs print-hidden">
+                <div className="flex flex-wrap items-center gap-2 text-slate-600">
+                  <span className="font-semibold text-slate-800">
+                    Analysis History:
+                  </span>
+                  {runHistory.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {runHistory.slice(0, 4).map((item) => {
+                        const isActive = report?.runId === item.runId;
+                        return (
+                          <button
+                            key={item.storageKey}
+                            type="button"
+                            onClick={() => handleSelectHistoryRun(item)}
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                              isActive
+                                ? 'border-cyan-300 bg-cyan-50 text-[#0E7490] font-semibold'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-cyan-300 hover:bg-white'
+                            }`}
+                          >
+                            <span>{item.diseaseName}</span>
+                            <span className="font-mono text-[10px] opacity-75">
+                              {item.diseaseId}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <span className="text-slate-500">
+                      Completed runs are automatically cached locally for
+                      instant disease switching.
+                    </span>
+                  )}
+                </div>
+
+                <RunHistoryMenu
+                  history={runHistory}
+                  activeRunId={report?.runId}
+                  onSelectRun={handleSelectHistoryRun}
+                  onDeleteRun={handleDeleteHistoryRun}
+                  onClearHistory={handleClearHistory}
+                  align="right"
+                />
+              </div>
+
+              <WorkflowProgress
+                stages={stages}
+                isRunning={isRunning}
+                onInspectWorkflow={() => navigateToView('workflow')}
               />
-              <div className="space-y-1">
-                <p className="font-semibold">Analysis could not be completed</p>
-                <p className="text-xs leading-relaxed text-rose-800">
-                  {errorMessage}
-                </p>
-              </div>
+
+              {/* Error state */}
+              {errorMessage && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50/80 p-5 text-sm text-rose-900"
+                >
+                  <AlertCircle
+                    className="mt-0.5 h-5 w-5 shrink-0 text-rose-700"
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      Analysis could not be completed
+                    </p>
+                    <p className="text-xs leading-relaxed text-rose-800">
+                      {errorMessage}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Active Loading State */}
+              {isRunning && !report && (
+                <div className="rounded-xl border border-slate-200 bg-white p-8 flex flex-col items-center justify-center text-center gap-3">
+                  <Loader2
+                    className="h-6 w-6 animate-spin text-cyan-700"
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-1">
+                    <p className="font-display text-sm font-semibold text-slate-900">
+                      Retrieving live biological evidence for {diseaseName}
+                    </p>
+                    <p className="max-w-md text-xs leading-relaxed text-slate-500">
+                      Querying Open Targets GraphQL, ChEMBL REST mechanisms, and
+                      NCBI PubMed E-utilities sequentially before running Gemini
+                      grounded synthesis. Live multi-API queries typically take
+                      25–50 seconds.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigateToView('workflow')}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-sky-800 hover:underline cursor-pointer"
+                  >
+                    <span>Inspect live stage execution log</span>
+                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+
+              {/* Empty / Pre-run Guidance State */}
+              {!isRunning && !report && !errorMessage && (
+                <div className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8">
+                  <div className="grid grid-cols-1 gap-8 md:grid-cols-3">
+                    <div className="space-y-1.5">
+                      <p className="font-mono text-xs text-cyan-700 font-medium">
+                        01. Disease-to-Target Grounding
+                      </p>
+                      <h3 className="font-display text-sm font-semibold text-slate-900">
+                        Open Targets Ontology Verification
+                      </h3>
+                      <p className="text-xs leading-relaxed text-slate-600">
+                        Validates disease identifiers (such as{' '}
+                        <span className="font-mono">MONDO_0011382</span> and{' '}
+                        <span className="font-mono">EFO_0700066</span> for
+                        Sickle Cell Anemia) and retrieves human protein targets,
+                        UniProt mappings, 6-dimension evidence profiles, and
+                        Reactome pathways.
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <p className="font-mono text-xs text-cyan-700 font-medium">
+                        02. Target-to-Drug Mechanism Mapping
+                      </p>
+                      <h3 className="font-display text-sm font-semibold text-slate-900">
+                        ChEMBL Pharmacology & Indications
+                      </h3>
+                      <p className="text-xs leading-relaxed text-slate-600">
+                        Retrieves curated drug–target mechanisms of action,
+                        clinical development phases, safety flags (black box or
+                        withdrawn warnings), and approved indications to
+                        separate existing precedent from repurposing hypotheses.
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <p className="font-mono text-xs text-cyan-700 font-medium">
+                        03. Literature Audit & Synthesis
+                      </p>
+                      <h3 className="font-display text-sm font-semibold text-slate-900">
+                        PubMed Classification & Citation Guard
+                      </h3>
+                      <p className="text-xs leading-relaxed text-slate-600">
+                        Classifies PubMed records into direct disease-relevant
+                        vs. off-disease papers, applies deterministic 4-tier
+                        prioritization, and enforces a citation guard on every
+                        Gemini claim.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Workspace Completed Overview: Concise Summary + Focused Screen Jump Cards */}
+              {report && workspaceJumpMetrics && (
+                <div className="space-y-7">
+                  {report.warnings.length > 0 && (
+                    <div
+                      role="status"
+                      className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-950 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="flex items-center gap-2 font-semibold text-amber-900">
+                        <AlertTriangle
+                          className="h-4 w-4 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {report.warnings.length} data retrieval notice
+                          {report.warnings.length === 1 ? '' : 's'} logged
+                          during this run.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => navigateToView('provenance')}
+                        className="inline-flex items-center gap-1 font-medium text-amber-900 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <span>Review in Provenance</span>
+                        <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Focused View Jump-Link Cards */}
+                  <section aria-label="Focused evidence views">
+                    <div className="mb-3 flex items-baseline justify-between gap-2">
+                      <h2 className="font-display text-sm font-semibold text-slate-700">
+                        Explore Focused Views
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        Open dedicated screens for full candidate tables,
+                        6-dimension target profiles, network graph, and audits
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-5">
+                      <button
+                        type="button"
+                        onClick={() => handleInspectCandidates()}
+                        className="group flex flex-col justify-between rounded-xl border border-slate-200 border-t-2 border-t-[#0EA5E9] bg-white p-4 text-left transition-colors hover:border-cyan-300 hover:bg-cyan-50/20 cursor-pointer"
+                      >
+                        <div className="space-y-1">
+                          <p className="text-xs font-semibold text-slate-900">
+                            Candidates
+                          </p>
+                          <p className="font-mono text-xl font-bold text-slate-900 tabular-nums">
+                            {report.candidates.length}
+                          </p>
+                          <p className="text-[11px] leading-snug text-slate-500">
+                            {workspaceJumpMetrics.totalEdges} edges
+                            {workspaceJumpMetrics.safetyFlaggedCount > 0
+                              ? ` · ${workspaceJumpMetrics.safetyFlaggedCount} safety flagged`
+                              : ' · 4-tier evidence checklists'}
+                          </p>
+                        </div>
+                        <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-sky-800 group-hover:underline">
+                          <span>Inspect drugs</span>
+                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => navigateToView('targets')}
+                        className="group flex flex-col justify-between rounded-xl border border-slate-200 border-t-2 border-t-emerald-500 bg-white p-4 text-left transition-colors hover:border-emerald-300 hover:bg-emerald-50/20 cursor-pointer"
+                      >
+                        <div className="space-y-1">
+                          <p className="text-xs font-semibold text-slate-900">
+                            Targets & Pathways
+                          </p>
+                          <p className="font-mono text-xl font-bold text-slate-900 tabular-nums">
+                            {report.targets.length}
+                          </p>
+                          <p className="text-[11px] leading-snug text-slate-500">
+                            6-dimension evidence profiles & Reactome pathways
+                          </p>
+                        </div>
+                        <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-sky-800 group-hover:underline">
+                          <span>Inspect targets</span>
+                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => navigateToView('network')}
+                        className="group flex flex-col justify-between rounded-xl border border-slate-200 border-t-2 border-t-cyan-600 bg-white p-4 text-left transition-colors hover:border-cyan-300 hover:bg-cyan-50/20 cursor-pointer"
+                      >
+                        <div className="space-y-1">
+                          <p className="text-xs font-semibold text-slate-900">
+                            Network
+                          </p>
+                          <p className="font-mono text-xl font-bold text-slate-900 tabular-nums">
+                            {workspaceJumpMetrics.totalEdges}
+                          </p>
+                          <p className="text-[11px] leading-snug text-slate-500">
+                            Interactive Disease → Target → Drug provenance graph
+                          </p>
+                        </div>
+                        <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-sky-800 group-hover:underline">
+                          <span>Open graph</span>
+                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => navigateToView('workflow')}
+                        className="group flex flex-col justify-between rounded-xl border border-slate-200 border-t-2 border-t-amber-500 bg-white p-4 text-left transition-colors hover:border-amber-300 hover:bg-amber-50/20 cursor-pointer"
+                      >
+                        <div className="space-y-1">
+                          <p className="text-xs font-semibold text-slate-900">
+                            Workflow
+                          </p>
+                          <p className="font-mono text-xl font-bold text-slate-900 tabular-nums">
+                            {workspaceJumpMetrics.totalStageDurationSec}s
+                          </p>
+                          <p className="text-[11px] leading-snug text-slate-500">
+                            4 sequential stages with execution logs & timings
+                          </p>
+                        </div>
+                        <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-sky-800 group-hover:underline">
+                          <span>View stages</span>
+                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => navigateToView('provenance')}
+                        className="group flex flex-col justify-between rounded-xl border border-slate-200 border-t-2 border-t-slate-600 bg-white p-4 text-left transition-colors hover:border-slate-300 hover:bg-slate-50/70 cursor-pointer"
+                      >
+                        <div className="space-y-1">
+                          <p className="text-xs font-semibold text-slate-900">
+                            Provenance
+                          </p>
+                          <p className="font-mono text-xl font-bold text-slate-900 tabular-nums">
+                            {workspaceJumpMetrics.verifiedAudits}/
+                            {report.audits.length}
+                          </p>
+                          <p className="text-[11px] leading-snug text-slate-500">
+                            MONDO/EFO resolution & API execution audit trail
+                          </p>
+                        </div>
+                        <span className="mt-3 inline-flex items-center gap-1 text-xs font-medium text-sky-800 group-hover:underline">
+                          <span>View audits</span>
+                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                        </span>
+                      </button>
+                    </div>
+                  </section>
+
+                  {/* Executive Disease Profile, 4 KPIs, Retrieved vs Gemini Synthesis */}
+                  <ExecutiveSummaryPanel report={report} />
+                </div>
+              )}
             </div>
-          </section>
+          </>
         )}
 
-        {/* Active Loading State */}
-        {isRunning && !report && (
-          <section className="mx-auto max-w-[1360px] px-6 py-8">
-            <div className="rounded-xl border border-slate-200 bg-white p-8 flex flex-col items-center justify-center text-center gap-3">
-              <Loader2
-                className="h-6 w-6 animate-spin text-sky-800"
-                aria-hidden="true"
+        {/* SCREEN 2: WORKFLOW */}
+        {activeView === 'workflow' && (
+          <div className="mx-auto max-w-[1360px] px-6 py-7 space-y-6">
+            {errorMessage && (
+              <div
+                role="alert"
+                className="flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50/80 p-5 text-sm text-rose-900"
+              >
+                <AlertCircle
+                  className="mt-0.5 h-5 w-5 shrink-0 text-rose-700"
+                  aria-hidden="true"
+                />
+                <div className="space-y-1">
+                  <p className="font-semibold">
+                    Analysis could not be completed
+                  </p>
+                  <p className="text-xs leading-relaxed text-rose-800">
+                    {errorMessage}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            <WorkflowProgress
+              stages={stages}
+              isRunning={isRunning}
+              showDetails
+            />
+
+            {report && (
+              <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <span className="text-slate-600">
+                  Run <span className="font-mono font-medium">{report.runId}</span>{' '}
+                  completed for{' '}
+                  <span className="font-semibold text-slate-900">
+                    {report.disease.resolvedName}
+                  </span>
+                  .
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleInspectCandidates()}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:border-cyan-300 hover:text-sky-900 cursor-pointer"
+                  >
+                    Candidates ({report.candidates.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateToView('targets')}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:border-cyan-300 hover:text-sky-900 cursor-pointer"
+                  >
+                    Targets ({report.targets.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateToView('network')}
+                    className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:border-cyan-300 hover:text-sky-900 cursor-pointer"
+                  >
+                    Network Graph
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateToView('provenance')}
+                    className="rounded-lg bg-[#082F49] px-3 py-1.5 font-semibold text-white hover:bg-[#0E7490] cursor-pointer"
+                  >
+                    Data Provenance
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* SCREEN 3: CANDIDATES */}
+        {activeView === 'candidates' && (
+          <div className="mx-auto max-w-[1360px] px-6 py-7">
+            {report ? (
+              <CandidatesScreenView
+                report={report}
+                initialTierFilter={candidateTierPreset}
+                onInspectTargetProfile={handleInspectTargetProfile}
               />
-              <div className="space-y-1">
-                <p className="font-display text-sm font-semibold text-slate-900">
-                  Retrieving live biological evidence for {diseaseName}
-                </p>
-                <p className="max-w-md text-xs leading-relaxed text-slate-500">
-                  Querying Open Targets GraphQL, ChEMBL REST mechanisms, and
-                  NCBI PubMed E-utilities sequentially before running Gemini
-                  grounded synthesis. Live multi-API queries typically take
-                  25–50 seconds.
-                </p>
-              </div>
-            </div>
-          </section>
+            ) : (
+              <EmptyViewState
+                viewTitle="Drug Candidates"
+                description="Run the 4-stage pipeline to retrieve ChEMBL drug–target mechanisms, deterministic 4-tier prioritization, PubMed evidence classifications, and clinical safety flags."
+                diseaseName={diseaseName}
+                isRunning={isRunning}
+                onRunAnalysis={handleRunAnalysis}
+                onGoWorkspace={() => navigateToView('workspace')}
+              />
+            )}
+          </div>
         )}
 
-        {/* Empty / Pre-run Guidance State */}
-        {!isRunning && !report && !errorMessage && (
-          <section className="mx-auto max-w-[1360px] px-6 py-8">
-            <div className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8">
-              <div className="grid grid-cols-1 gap-8 md:grid-cols-3">
-                <div className="space-y-1.5">
-                  <p className="font-mono text-xs text-slate-500">
-                    01. Disease-to-Target Grounding
-                  </p>
-                  <h3 className="font-display text-sm font-semibold text-slate-900">
-                    Open Targets Ontology Verification
-                  </h3>
-                  <p className="text-xs leading-relaxed text-slate-600">
-                    Validates disease identifiers (such as{' '}
-                    <span className="font-mono">MONDO_0011382</span> and{' '}
-                    <span className="font-mono">EFO_0700066</span> for Sickle
-                    Cell Anemia) and retrieves human protein targets, UniProt
-                    mappings, evidence modalities, and Reactome pathways.
-                  </p>
-                </div>
-
-                <div className="space-y-1.5">
-                  <p className="font-mono text-xs text-slate-500">
-                    02. Target-to-Drug Mechanism Mapping
-                  </p>
-                  <h3 className="font-display text-sm font-semibold text-slate-900">
-                    ChEMBL Pharmacology & Indications
-                  </h3>
-                  <p className="text-xs leading-relaxed text-slate-600">
-                    Retrieves curated drug-target mechanisms of action, clinical
-                    development phases, safety flags (black box or withdrawn
-                    warnings), and approved indications to separate existing
-                    precedent from repurposing candidates.
-                  </p>
-                </div>
-
-                <div className="space-y-1.5">
-                  <p className="font-mono text-xs text-slate-500">
-                    03. Literature Audit & Synthesis
-                  </p>
-                  <h3 className="font-display text-sm font-semibold text-slate-900">
-                    PubMed Citations & Grounded Interpretation
-                  </h3>
-                  <p className="text-xs leading-relaxed text-slate-600">
-                    Verifies direct drug-disease publications in PubMed with
-                    clickable PMID links, assigns transparent rule-based
-                    evidence categories without arbitrary scores, and separates
-                    Gemini interpretation from empirical facts.
-                  </p>
-                </div>
-              </div>
-            </div>
-          </section>
+        {/* SCREEN 4: TARGETS & PATHWAYS */}
+        {activeView === 'targets' && (
+          <div className="mx-auto max-w-[1360px] px-6 py-7">
+            {report ? (
+              <TargetLandscapeSection
+                disease={report.disease}
+                targets={report.targets}
+                highlightedTargetEnsg={highlightedTargetEnsg}
+                onClearHighlight={() => setHighlightedTargetEnsg(null)}
+              />
+            ) : (
+              <EmptyViewState
+                viewTitle="Targets & Pathways"
+                description="Run the 4-stage pipeline to retrieve Open Targets disease-associated genes, 6-dimension target evidence profiles, Reactome pathways, and tractability flags."
+                diseaseName={diseaseName}
+                isRunning={isRunning}
+                onRunAnalysis={handleRunAnalysis}
+                onGoWorkspace={() => navigateToView('workspace')}
+              />
+            )}
+          </div>
         )}
 
-        {/* Populated Results Dashboard */}
-        {report && <ResultsDashboard report={report} />}
+        {/* SCREEN 5: NETWORK */}
+        {activeView === 'network' && (
+          <div className="mx-auto max-w-[1360px] px-6 py-7">
+            {report ? (
+              <EvidenceNetworkView
+                report={report}
+                onInspectTarget={handleInspectTargetProfile}
+                onInspectCandidate={handleInspectCandidates}
+              />
+            ) : (
+              <EmptyViewState
+                viewTitle="Evidence Network"
+                description="Run the 4-stage pipeline to map the active disease ontology to Open Targets genes and curated ChEMBL drug–target edges in an interactive graph."
+                diseaseName={diseaseName}
+                isRunning={isRunning}
+                onRunAnalysis={handleRunAnalysis}
+                onGoWorkspace={() => navigateToView('workspace')}
+              />
+            )}
+          </div>
+        )}
+
+        {/* SCREEN 6: PROVENANCE */}
+        {activeView === 'provenance' && (
+          <div className="mx-auto max-w-[1360px] px-6 py-7">
+            {report ? (
+              <ProvenanceScreenView
+                report={report}
+                history={runHistory}
+                onExportJson={handleExportJson}
+                onPrintPdf={handlePrintPdf}
+                onSelectHistoryRun={handleSelectHistoryRun}
+                onDeleteHistoryRun={handleDeleteHistoryRun}
+                onClearHistory={handleClearHistory}
+              />
+            ) : (
+              <EmptyViewState
+                viewTitle="Data Provenance"
+                description="Run the 4-stage pipeline to inspect MONDO/EFO disease ontology resolution, cross-referenced ontology terms, and live Open Targets, ChEMBL, and PubMed API audits."
+                diseaseName={diseaseName}
+                isRunning={isRunning}
+                onRunAnalysis={handleRunAnalysis}
+                onGoWorkspace={() => navigateToView('workspace')}
+              />
+            )}
+          </div>
+        )}
       </main>
 
       <footer className="mt-auto border-t border-slate-200 bg-white">

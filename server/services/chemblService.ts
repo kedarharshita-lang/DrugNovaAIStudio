@@ -12,7 +12,7 @@ import { fetchJsonWithRetry } from './httpClient.ts';
 import type {
   BiologicalTarget,
   DrugIndicationRecord,
-  DrugTargetMechanism,
+  DrugTargetEdge,
 } from '../../shared/types.ts';
 
 interface ChemblTargetResponse {
@@ -96,7 +96,9 @@ export interface ChemblCandidateRecord {
   parenteral: boolean;
   atcClassifications: string[];
   chemblUrl: string;
-  mechanism: DrugTargetMechanism;
+  edges: DrugTargetEdge[];
+  targetCount: number;
+  mechanismCount: number;
   knownIndications: DrugIndicationRecord[];
 }
 
@@ -265,12 +267,25 @@ export interface ChemblRepurposingResult {
   candidates: ChemblCandidateRecord[];
   targetsQueried: number;
   targetsWithDrugs: number;
+  totalEdgesPreserved: number;
   warnings: string[];
 }
 
 /**
+ * Builds the deterministic edge identifier for a drug-target-mechanism link.
+ */
+export function buildDrugTargetEdgeId(
+  chemblId: string,
+  targetEnsg: string,
+  mechanismOfAction: string
+): string {
+  return `${chemblId}:${targetEnsg}:${mechanismOfAction}`;
+}
+
+/**
  * Queries ChEMBL for known drugs/compounds acting on Open Targets biological targets.
- * Prioritizes approved (Phase 4) and late-stage clinical compounds with verified mechanisms.
+ * Groups relationships by chemblId, deduplicates edges by edgeId, and preserves all
+ * distinct drug-target-mechanism edges instead of overwriting with a single target.
  */
 export async function fetchDrugCandidatesForTargets(
   targets: BiologicalTarget[],
@@ -278,9 +293,8 @@ export async function fetchDrugCandidatesForTargets(
 ): Promise<ChemblRepurposingResult> {
   const warnings: string[] = [];
   const rawLinks: Array<{
-    moleculeChemblId: string;
-    mechanism: DrugTargetMechanism;
-    targetRank: number;
+    chemblId: string;
+    edge: DrugTargetEdge;
     mechanismMaxPhase: number | null;
   }> = [];
 
@@ -305,20 +319,36 @@ export async function fetchDrugCandidatesForTargets(
             foundForTarget = true;
 
             for (const mec of mechanisms) {
-              const molId = mec.parent_molecule_chembl_id || mec.molecule_chembl_id;
-              if (!molId) continue;
+              const chemblId = mec.parent_molecule_chembl_id || mec.molecule_chembl_id;
+              if (!chemblId) continue;
+
+              const rawMechanism = mec.mechanism_of_action?.trim() || '';
+              const mechanismOfAction =
+                rawMechanism || 'Unspecified mechanism of action';
+              const sourceType = rawMechanism
+                ? 'curated_mechanism_of_action'
+                : 'inferred_fallback';
+              const edgeId = buildDrugTargetEdgeId(
+                chemblId,
+                target.ensemblId,
+                mechanismOfAction
+              );
 
               rawLinks.push({
-                moleculeChemblId: molId,
-                targetRank: target.associationRank,
+                chemblId,
                 mechanismMaxPhase: parsePhase(mec.max_phase),
-                mechanism: {
+                edge: {
+                  edgeId,
+                  chemblId,
                   targetChemblId: ct.targetChemblId,
                   targetPrefName: ct.prefName,
                   targetSymbol: target.approvedSymbol,
-                  targetEnsemblId: target.ensemblId,
+                  targetEnsg: target.ensemblId,
+                  targetName: target.approvedName,
                   uniprotId: target.uniprotId,
-                  mechanismOfAction: mec.mechanism_of_action || 'Unspecified mechanism of action',
+                  targetAssociationRank: target.associationRank,
+                  sourceType,
+                  mechanismOfAction,
                   actionType: mec.action_type ?? null,
                   directInteraction:
                     mec.direct_interaction === 1
@@ -335,6 +365,9 @@ export async function fetchDrugCandidatesForTargets(
                       refId: r.ref_id || '',
                       refUrl: isSafeHttpUrl(r.ref_url),
                     })),
+                  evidenceDatatypes: target.evidenceDatatypes.map((d) => d.label),
+                  pathways: target.pathways.map((p) => p.pathwayName),
+                  openTargetsUrl: target.sourceUrl,
                 },
               });
             }
@@ -359,58 +392,109 @@ export async function fetchDrugCandidatesForTargets(
       candidates: [],
       targetsQueried: targetsWithUniprot.length,
       targetsWithDrugs: 0,
+      totalEdgesPreserved: 0,
       warnings,
     };
   }
 
-  // Deduplicate by molecule ID, keeping the link to the highest-ranked disease target
-  const dedupedByMolecule = new Map<string, (typeof rawLinks)[number]>();
+  // Group all retrieved edges by chemblId and deduplicate edges by composite edgeId
+  const groupedByChemblId = new Map<
+    string,
+    {
+      edgesById: Map<string, DrugTargetEdge>;
+      bestTargetRank: number;
+      maxMechanismPhase: number | null;
+    }
+  >();
+
   for (const link of rawLinks) {
-    const existing = dedupedByMolecule.get(link.moleculeChemblId);
-    if (!existing || link.targetRank < existing.targetRank) {
-      dedupedByMolecule.set(link.moleculeChemblId, link);
+    let group = groupedByChemblId.get(link.chemblId);
+    if (!group) {
+      group = {
+        edgesById: new Map<string, DrugTargetEdge>(),
+        bestTargetRank: link.edge.targetAssociationRank,
+        maxMechanismPhase: link.mechanismMaxPhase,
+      };
+      groupedByChemblId.set(link.chemblId, group);
+    }
+
+    if (link.edge.targetAssociationRank < group.bestTargetRank) {
+      group.bestTargetRank = link.edge.targetAssociationRank;
+    }
+    if (
+      link.mechanismMaxPhase !== null &&
+      (group.maxMechanismPhase === null || link.mechanismMaxPhase > group.maxMechanismPhase)
+    ) {
+      group.maxMechanismPhase = link.mechanismMaxPhase;
+    }
+
+    const existingEdge = group.edgesById.get(link.edge.edgeId);
+    if (!existingEdge) {
+      group.edgesById.set(link.edge.edgeId, link.edge);
+    } else if (link.edge.mechanismRefs.length > existingEdge.mechanismRefs.length) {
+      // Preserve richer citation refs if duplicate edgeId appears across ChEMBL target aliases
+      group.edgesById.set(link.edge.edgeId, {
+        ...existingEdge,
+        mechanismRefs: link.edge.mechanismRefs,
+      });
     }
   }
 
-  // Sort candidate molecules: prefer higher clinical phase (repurposing relevance) and higher target rank,
-  // while diversifying across targets so one target (e.g., OPRM1 opioids) doesn't crowd out the entire list.
-  const allMoleculeIds = Array.from(dedupedByMolecule.keys());
+  // Sort candidate molecules: prefer higher clinical phase, then best Open Targets rank, then edge count
+  const allMoleculeIds = Array.from(groupedByChemblId.keys());
   const moleculeMap = await fetchMoleculeDetailsBatch(allMoleculeIds);
 
   const enriched = allMoleculeIds
     .map((molId) => {
-      const link = dedupedByMolecule.get(molId)!;
+      const group = groupedByChemblId.get(molId)!;
       const mol = moleculeMap.get(molId);
       const drugName = mol?.pref_name?.trim();
       if (!drugName) return null; // Skip unnamed screening compounds without preferred drug names
 
-      const maxPhase = parsePhase(mol?.max_phase) ?? link.mechanismMaxPhase;
+      const edges = Array.from(group.edgesById.values()).sort((a, b) => {
+        if (a.targetAssociationRank !== b.targetAssociationRank) {
+          return a.targetAssociationRank - b.targetAssociationRank;
+        }
+        const symDiff = a.targetSymbol.localeCompare(b.targetSymbol);
+        if (symDiff !== 0) return symDiff;
+        return a.mechanismOfAction.localeCompare(b.mechanismOfAction);
+      });
+
+      const targetCount = new Set(edges.map((e) => e.targetEnsg)).size;
+      const mechanismCount = new Set(
+        edges.map((e) => e.mechanismOfAction.toLowerCase())
+      ).size;
+
+      const maxPhase = parsePhase(mol?.max_phase) ?? group.maxMechanismPhase;
       return {
         molId,
-        link,
         mol,
         drugName,
+        edges,
+        targetCount,
+        mechanismCount,
+        bestTargetRank: group.bestTargetRank,
         maxPhase: maxPhase ?? 0,
       };
     })
     .filter((item): item is NonNullable<typeof item> => item !== null)
     .sort((a, b) => {
-      // Approved drugs first, then Phase 3/2, then by Open Targets disease-target rank
       if (b.maxPhase !== a.maxPhase) return b.maxPhase - a.maxPhase;
-      return a.link.targetRank - b.link.targetRank;
+      if (a.bestTargetRank !== b.bestTargetRank) return a.bestTargetRank - b.bestTargetRank;
+      return b.targetCount - a.targetCount;
     });
 
-  // Select a diverse set of top candidates (at most 2 drugs per target initially, then fill up to maxCandidates)
+  // Select a diverse set of top candidates (at most 2 drugs per primary target initially, then fill up to maxCandidates)
   const selected: typeof enriched = [];
   const perTargetCount = new Map<string, number>();
 
   for (const item of enriched) {
     if (selected.length >= maxCandidates) break;
-    const sym = item.link.mechanism.targetSymbol;
-    const count = perTargetCount.get(sym) ?? 0;
+    const primarySym = item.edges[0]?.targetSymbol ?? '';
+    const count = perTargetCount.get(primarySym) ?? 0;
     if (count < 2) {
       selected.push(item);
-      perTargetCount.set(sym, count + 1);
+      perTargetCount.set(primarySym, count + 1);
     }
   }
 
@@ -428,28 +512,35 @@ export async function fetchDrugCandidatesForTargets(
   const selectedIds = selected.map((s) => s.molId);
   const indicationsMap = await fetchDrugIndicationsBatch(selectedIds);
 
-  const candidates: ChemblCandidateRecord[] = selected.map(({ molId, link, mol, drugName, maxPhase }) => ({
-    moleculeChemblId: molId,
-    drugName,
-    moleculeType: mol?.molecule_type || 'Small molecule',
-    maxPhase: maxPhase > 0 ? maxPhase : null,
-    firstApprovalYear: mol?.first_approval ?? null,
-    isApprovedDrug: maxPhase >= 4,
-    blackBoxWarning: mol?.black_box_warning === 1,
-    withdrawnFlag: Boolean(mol?.withdrawn_flag),
-    withdrawnReason: mol?.withdrawn_reason ?? null,
-    oral: Boolean(mol?.oral),
-    parenteral: Boolean(mol?.parenteral),
-    atcClassifications: mol?.atc_classifications ?? [],
-    chemblUrl: `${config.apis.chemblWebBaseUrl}/compound_report_card/${encodeURIComponent(molId)}/`,
-    mechanism: link.mechanism,
-    knownIndications: indicationsMap.get(molId) ?? [],
-  }));
+  const candidates: ChemblCandidateRecord[] = selected.map(
+    ({ molId, mol, drugName, edges, targetCount, mechanismCount, maxPhase }) => ({
+      moleculeChemblId: molId,
+      drugName,
+      moleculeType: mol?.molecule_type || 'Small molecule',
+      maxPhase: maxPhase > 0 ? maxPhase : null,
+      firstApprovalYear: mol?.first_approval ?? null,
+      isApprovedDrug: maxPhase >= 4,
+      blackBoxWarning: mol?.black_box_warning === 1,
+      withdrawnFlag: Boolean(mol?.withdrawn_flag),
+      withdrawnReason: mol?.withdrawn_reason ?? null,
+      oral: Boolean(mol?.oral),
+      parenteral: Boolean(mol?.parenteral),
+      atcClassifications: mol?.atc_classifications ?? [],
+      chemblUrl: `${config.apis.chemblWebBaseUrl}/compound_report_card/${encodeURIComponent(molId)}/`,
+      edges,
+      targetCount,
+      mechanismCount,
+      knownIndications: indicationsMap.get(molId) ?? [],
+    })
+  );
+
+  const totalEdgesPreserved = candidates.reduce((sum, c) => sum + c.edges.length, 0);
 
   return {
     candidates,
     targetsQueried: targetsWithUniprot.length,
     targetsWithDrugs,
+    totalEdgesPreserved,
     warnings,
   };
 }

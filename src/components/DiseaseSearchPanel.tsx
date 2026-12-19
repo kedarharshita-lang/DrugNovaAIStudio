@@ -1,9 +1,10 @@
 /**
- * Disease query & workflow launch panel.
+ * Disease query & workflow launch hero panel.
  *
- * Pre-filled with Sickle Cell Anemia (MONDO_0011382 / EFO_0700066), supports
- * live Open Targets ontology lookup, and lets researchers adjust target and
- * candidate limits before launching the sequential 4-agent workflow.
+ * Styled with a multi-stop capsule-nova gradient (#082F49 -> #0E7490 -> #0284C7)
+ * and a subtle warm amber (#F59E0B) radial glow on the right, pairing crisp
+ * light editorial copy on the left with a high-contrast white search/control card
+ * on the right. Pre-filled with Sickle Cell Anemia (MONDO_0011382 / EFO_0700066).
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -90,7 +91,9 @@ export function DiseaseSearchPanel({
       } catch (err) {
         if ((err as Error).name !== 'AbortError') {
           setSearchError(
-            err instanceof Error ? err.message : 'Unable to search Open Targets.'
+            err instanceof Error
+              ? err.message
+              : 'Unable to search Open Targets.'
           );
         }
       } finally {
@@ -115,39 +118,56 @@ export function DiseaseSearchPanel({
   return (
     <section
       id="analysis-workspace"
-      className="border-b border-slate-200 bg-white"
+      className="relative overflow-hidden border-b border-sky-900/30 bg-gradient-to-br from-[#082F49] via-[#0E7490] to-[#0284C7]"
     >
-      <div className="mx-auto max-w-[1360px] px-6 py-8 lg:py-10">
-        <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-start">
-          {/* Left editorial introduction */}
-          <div className="lg:col-span-5 space-y-3">
-            <p className="text-xs font-medium tracking-wide text-sky-800">
+      {/* Subtle warm amber radial glow echoing the capsule-nova spark on the right */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_52%_72%_at_86%_28%,rgba(245,158,11,0.28)_0%,rgba(245,158,11,0.10)_42%,transparent_75%)]"
+      />
+      {/* Deep slate vignette on bottom-left for consistent WCAG AAA contrast on hero prose */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_60%_80%_at_12%_85%,rgba(8,47,73,0.55)_0%,transparent_70%)]"
+      />
+
+      <div className="relative mx-auto max-w-[1360px] px-6 py-9 lg:py-11">
+        <div className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:items-center">
+          {/* Left editorial introduction — crisp light typography */}
+          <div className="lg:col-span-5 space-y-3.5">
+            <p className="text-xs font-semibold tracking-wide text-amber-300">
               Evidence-Grounded Translational Repurposing
             </p>
-            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl [text-wrap:balance]">
+            <h1 className="font-display text-2xl font-bold tracking-tight text-white sm:text-3xl lg:text-[2rem] lg:leading-[1.18] [text-wrap:balance]">
               Traceable disease-to-target-to-drug analysis
             </h1>
-            <p className="text-sm leading-relaxed text-slate-600 max-w-prose">
+            <p className="text-sm leading-relaxed text-sky-100/95 max-w-prose">
               DrugNova coordinates four sequential research stages across Open
               Targets, ChEMBL, and PubMed, then applies Gemini strictly to
               interpret retrieved records—clearly separating established
               drug-target mechanisms from unvalidated repurposing hypotheses.
             </p>
-            <div className="pt-1 text-xs text-slate-500 flex flex-wrap items-center gap-x-2.5 gap-y-1">
+            <div className="pt-1 text-xs font-medium text-cyan-200/90 flex flex-wrap items-center gap-x-2.5 gap-y-1">
               <span>Open Targets GraphQL</span>
-              <span aria-hidden="true">·</span>
+              <span aria-hidden="true" className="text-sky-300/60">
+                ·
+              </span>
               <span>ChEMBL REST API</span>
-              <span aria-hidden="true">·</span>
+              <span aria-hidden="true" className="text-sky-300/60">
+                ·
+              </span>
               <span>PubMed E-utilities</span>
-              <span aria-hidden="true">·</span>
+              <span aria-hidden="true" className="text-sky-300/60">
+                ·
+              </span>
               <span>Gemini Synthesis</span>
             </div>
           </div>
 
-          {/* Right query & launch console */}
+          {/* Right high-contrast white search & control card */}
           <form
             onSubmit={handleFormSubmit}
-            className="lg:col-span-7 rounded-xl border border-slate-200 bg-slate-50/70 p-5 sm:p-6 space-y-5"
+            className="lg:col-span-7 rounded-2xl border border-white/25 bg-white p-5 sm:p-6 shadow-xl shadow-slate-950/20 space-y-5"
           >
             <div ref={containerRef} className="relative space-y-2">
               <div className="flex items-baseline justify-between gap-4">
@@ -186,7 +206,7 @@ export function DiseaseSearchPanel({
                     setDropdownOpen(true);
                   }}
                   placeholder="Enter a disease name (e.g., Sickle Cell Anemia)..."
-                  className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-10 pr-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-700 focus:outline-none focus:ring-2 focus:ring-sky-700/15 disabled:bg-slate-100 disabled:text-slate-500"
+                  className="w-full rounded-lg border border-slate-300 bg-white py-2.5 pl-10 pr-10 text-sm text-slate-900 placeholder:text-slate-400 focus:border-cyan-600 focus:outline-none focus:ring-2 focus:ring-cyan-600/20 disabled:bg-slate-100 disabled:text-slate-500"
                   autoComplete="off"
                 />
                 {isSearching && (
@@ -257,7 +277,8 @@ export function DiseaseSearchPanel({
                   {presets.map((preset) => {
                     const isActive =
                       preset.primaryId === primaryId ||
-                      preset.name.toLowerCase() === diseaseName.trim().toLowerCase();
+                      preset.name.toLowerCase() ===
+                        diseaseName.trim().toLowerCase();
                     return (
                       <button
                         key={preset.primaryId}
@@ -301,7 +322,7 @@ export function DiseaseSearchPanel({
                     value={maxTargets}
                     disabled={isRunning}
                     onChange={(e) => onChangeMaxTargets(Number(e.target.value))}
-                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-sky-700 focus:outline-none disabled:bg-slate-100"
+                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-cyan-600 focus:outline-none disabled:bg-slate-100"
                   >
                     <option value={8}>Top 8 targets</option>
                     <option value={12}>Top 12 targets</option>
@@ -323,7 +344,7 @@ export function DiseaseSearchPanel({
                     onChange={(e) =>
                       onChangeMaxCandidates(Number(e.target.value))
                     }
-                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-sky-700 focus:outline-none disabled:bg-slate-100"
+                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-cyan-600 focus:outline-none disabled:bg-slate-100"
                   >
                     <option value={6}>Up to 6 drugs</option>
                     <option value={8}>Up to 8 drugs</option>
@@ -346,7 +367,7 @@ export function DiseaseSearchPanel({
                 <button
                   type="submit"
                   disabled={isRunning || diseaseName.trim().length < 2}
-                  className="inline-flex items-center gap-2 rounded-lg bg-sky-800 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-sky-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-700 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#082F49] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#0E7490] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {isRunning ? (
                     <>
@@ -359,7 +380,7 @@ export function DiseaseSearchPanel({
                   ) : (
                     <>
                       <Play
-                        className="h-3.5 w-3.5 fill-current"
+                        className="h-3.5 w-3.5 fill-current text-amber-400"
                         aria-hidden="true"
                       />
                       <span>Run Multi-Agent Analysis</span>

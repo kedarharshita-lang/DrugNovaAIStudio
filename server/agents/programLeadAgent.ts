@@ -109,8 +109,8 @@ export async function runMultiAgentWorkflow(
     startedAt: new Date(leadStart).toISOString(),
     summary: `Scoping repurposing workflow for "${request.diseaseName}"`,
     detail: request.diseaseId
-      ? `Primary ontology ID: ${request.diseaseId}`
-      : 'Resolving ontology identifier via Open Targets',
+      ? `Resolving ontology (requested ${request.diseaseId}; preferring MONDO disease scope + EFO cross-refs)`
+      : 'Resolving primary MONDO/EFO disease ontology via Open Targets GraphQL',
   });
   callbacks?.onLog?.(
     'program_lead',
@@ -151,7 +151,13 @@ export async function runMultiAgentWorkflow(
       status: bioResult.targets.length > 0 ? 'completed' : 'warning',
       completedAt: new Date().toISOString(),
       durationMs: Date.now() - bioStart,
-      summary: `Verified ${bioResult.disease.resolvedName} (${bioResult.disease.primaryId}) — ${bioResult.targets.length} top targets retrieved from ${bioResult.disease.totalAssociatedTargets.toLocaleString()} total associations`,
+      summary: `Resolved ${bioResult.disease.ontologyResolution.primaryLabel} (${bioResult.disease.ontologyResolution.primaryId}${
+        bioResult.disease.ontologyResolution.crossRefs.length > 0
+          ? `; ${bioResult.disease.ontologyResolution.crossRefs.length} cross-ref${
+              bioResult.disease.ontologyResolution.crossRefs.length === 1 ? '' : 's'
+            }`
+          : ''
+      }) — ${bioResult.targets.length} top targets from ${bioResult.disease.totalAssociatedTargets.toLocaleString()} associations`,
       detail: bioResult.targets.slice(0, 6).map((t) => t.approvedSymbol).join(', '),
     });
   } catch (err) {
@@ -188,7 +194,7 @@ export async function runMultiAgentWorkflow(
     durationMs: Date.now() - repStart,
     summary:
       repResult.candidates.length > 0
-        ? `Retrieved ${repResult.candidates.length} named compounds across ${repResult.targetsWithDrugs} druggable targets in ChEMBL`
+        ? `Retrieved ${repResult.candidates.length} named compounds (${repResult.totalEdgesPreserved} drug–target edges) across ${repResult.targetsWithDrugs} druggable targets in ChEMBL`
         : 'No named ChEMBL drug mechanisms found for the retrieved top targets',
     detail: repResult.candidates.slice(0, 5).map((c) => c.drugName).join(', '),
   });
@@ -212,14 +218,22 @@ export async function runMultiAgentWorkflow(
   warnings.push(...criticResult.warnings);
 
   const totalPmids = criticResult.candidates.reduce(
-    (acc, c) => acc + c.literature.retrievedReferences.length,
+    (acc, c) => acc + c.literature.classifiedRecords.length,
+    0
+  );
+  const totalDirectRelevantPmids = criticResult.candidates.reduce(
+    (acc, c) => acc + c.literature.directDiseaseRelevantCount,
+    0
+  );
+  const totalOffDiseasePmids = criticResult.candidates.reduce(
+    (acc, c) => acc + c.literature.offDiseaseCount,
     0
   );
   updateStage('evidence_critic', {
     status: criticResult.audit.status === 'unavailable' ? 'warning' : 'completed',
     completedAt: new Date().toISOString(),
     durationMs: Date.now() - criticStart,
-    summary: `Audited ${criticResult.candidates.length} candidates with ${totalPmids} traceable PubMed citations and transparent risk flags`,
+    summary: `Audited ${criticResult.candidates.length} candidates — classified ${totalPmids} PMIDs (${totalDirectRelevantPmids} direct disease-relevant, ${totalOffDiseasePmids} off-disease flagged)`,
   });
 
   // =========================================================================
@@ -239,24 +253,32 @@ export async function runMultiAgentWorkflow(
   const precedentCount = candidates.filter(
     (c) => c.assessment.repurposingStatus === 'Existing Clinical Precedent'
   ).length;
-  const literatureSupportedCount = candidates.filter(
+  const directLiteratureSupportedCount = candidates.filter(
+    (c) => c.literature.directDiseaseRelevantCount > 0
+  ).length;
+  const rawHitCandidatesCount = candidates.filter(
     (c) => c.literature.totalDrugDiseaseHits > 0
   ).length;
 
+  const { ontologyResolution } = bioResult.disease;
+  const crossRefInline =
+    ontologyResolution.crossRefs.length > 0
+      ? ` (cross-referenced: ${ontologyResolution.crossRefs
+          .map((r) => `${r.id}: ${r.associationCount.toLocaleString()}`)
+          .join(', ')})`
+      : '';
+
   const retrievedFactsSummary: string[] = [
-    `Open Targets verified ${bioResult.disease.resolvedName} (${bioResult.disease.primaryId}${
-      bioResult.disease.efoId && bioResult.disease.efoId !== bioResult.disease.primaryId
-        ? ` / cross-referenced ${bioResult.disease.efoId}`
-        : ''
-    }) with ${bioResult.disease.totalAssociatedTargets.toLocaleString()} total associated targets; the top ${bioResult.targets.length} targets were evaluated.`,
-    `ChEMBL identified ${candidates.length} named compounds with curated target mechanisms across ${repResult.targetsWithDrugs} of ${repResult.targetsQueried} UniProt-mapped targets (${repurposingCount} repurposing candidates and ${precedentCount} drugs with existing clinical precedent in ${bioResult.disease.resolvedName}).`,
-    `PubMed E-utilities found direct drug-disease publications for ${literatureSupportedCount} of ${candidates.length} candidates (${totalPmids} verifiable PMIDs attached).`,
+    `Open Targets resolved primary ontology ${ontologyResolution.primaryId} ("${ontologyResolution.primaryLabel}", ${ontologyResolution.primaryAssociationCount.toLocaleString()} associations)${crossRefInline}; the top ${bioResult.targets.length} targets were evaluated.`,
+    `ChEMBL identified ${candidates.length} named compounds preserving ${repResult.totalEdgesPreserved} curated drug–target edges across ${repResult.targetsWithDrugs} of ${repResult.targetsQueried} UniProt-mapped targets (${repurposingCount} repurposing candidates and ${precedentCount} drugs with existing clinical precedent in ${bioResult.disease.resolvedName}).`,
+    `PubMed E-utilities returned raw drug–disease hits for ${rawHitCandidatesCount} of ${candidates.length} candidates; classification of ${totalPmids} retrieved PMIDs confirmed direct disease-relevant records for ${directLiteratureSupportedCount} candidates (${totalDirectRelevantPmids} direct disease-relevant, ${totalOffDiseasePmids} off-disease flagged).`,
   ];
 
   let executiveSummary: ExecutiveSummary = {
     retrievedFactsSummary,
     geminiOverview: null,
     geminiScientificCaveats: [],
+    evidenceLinkedSynthesis: null,
     geminiStatus: 'unavailable',
   };
 
@@ -264,6 +286,7 @@ export async function runMultiAgentWorkflow(
     try {
       const geminiOut = await synthesizeRepurposingEvidence({
         disease: bioResult.disease,
+        targets: bioResult.targets,
         candidates,
       });
 
@@ -278,8 +301,16 @@ export async function runMultiAgentWorkflow(
         retrievedFactsSummary,
         geminiOverview: geminiOut.overview,
         geminiScientificCaveats: geminiOut.scientificCaveats,
+        evidenceLinkedSynthesis: geminiOut.evidenceLinkedSynthesis,
         geminiStatus: 'completed',
       };
+
+      const { validation } = geminiOut.evidenceLinkedSynthesis;
+      if (validation.strippedUngroundedCitations.length > 0) {
+        warnings.push(
+          `Citation validation guard stripped ${validation.strippedUngroundedCitations.length} ungrounded ID(s) from Gemini synthesis output.`
+        );
+      }
 
       audits.push({
         source: 'Gemini',
@@ -287,7 +318,7 @@ export async function runMultiAgentWorkflow(
         endpoint: `Interactions API (${config.gemini.model})`,
         recordsRetrieved: Object.keys(geminiOut.candidateInterpretations).length,
         durationMs: Date.now() - synthStart,
-        note: 'Generated grounded interpretations strictly from retrieved Open Targets, ChEMBL, and PubMed records.',
+        note: `Generated 4-section evidence-linked synthesis and candidate interpretations. Citation guard verified ${validation.verifiedCitationCount}/${validation.totalCitationsChecked} cited IDs (${validation.strippedUngroundedCitations.length} ungrounded stripped).`,
       });
     } catch (err) {
       const errMessage = err instanceof Error ? err.message : String(err);
@@ -300,6 +331,7 @@ export async function runMultiAgentWorkflow(
         retrievedFactsSummary,
         geminiOverview: null,
         geminiScientificCaveats: [],
+        evidenceLinkedSynthesis: null,
         geminiStatus: 'unavailable',
         geminiError: errMessage,
       };

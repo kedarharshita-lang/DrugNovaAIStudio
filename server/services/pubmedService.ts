@@ -2,12 +2,13 @@
  * NCBI PubMed E-utilities service.
  *
  * Retrieves real scientific literature references (PMIDs, titles, authors, journals,
- * publication dates, DOIs, and direct PubMed URLs) with rate-limit pacing.
+ * publication years, DOIs, direct PubMed URLs, and batched XML abstracts/publication
+ * types via efetch.fcgi) with strict NCBI rate-limit pacing.
  */
 
 import { config } from '../config.ts';
 import { logger } from '../logger.ts';
-import { fetchJsonWithRetry } from './httpClient.ts';
+import { fetchJsonWithRetry, fetchTextWithRetry } from './httpClient.ts';
 import type { LiteratureReference } from '../../shared/types.ts';
 
 interface ESearchResponse {
@@ -46,10 +47,13 @@ async function waitForRateLimit(): Promise<void> {
   lastPubmedRequestAt = Date.now();
 }
 
-function buildEutilsParams(extra: Record<string, string>): string {
+function buildEutilsParams(
+  extra: Record<string, string>,
+  retmode: 'json' | 'xml' = 'json'
+): string {
   const params = new URLSearchParams({
     db: 'pubmed',
-    retmode: 'json',
+    retmode,
     tool: config.apis.pubmedToolName,
     ...extra,
   });
@@ -61,6 +65,138 @@ function buildEutilsParams(extra: Record<string, string>): string {
 
 function sanitizeSearchTerm(term: string): string {
   return term.replace(/["<>\\]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function extractPublicationYear(pubDate: string): string {
+  const match = pubDate.match(/\b(19|20)\d{2}\b/);
+  return match ? match[0] : 'Unknown';
+}
+
+function decodeXmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) =>
+      String.fromCodePoint(parseInt(hex, 16))
+    )
+    .replace(/&#(\d+);/g, (_, dec: string) =>
+      String.fromCodePoint(parseInt(dec, 10))
+    );
+}
+
+function stripXmlTags(xml: string): string {
+  return decodeXmlEntities(xml.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export interface PubmedAbstractMetadata {
+  abstractText: string | null;
+  publicationTypes: string[];
+}
+
+/**
+ * Parses PubMed efetch XML into a map of PMID -> { abstractText, publicationTypes }.
+ */
+function parsePubmedEfetchXml(xml: string): Map<string, PubmedAbstractMetadata> {
+  const map = new Map<string, PubmedAbstractMetadata>();
+  const articleRegex = /<PubmedArticle>([\s\S]*?)<\/PubmedArticle>/g;
+  let articleMatch: RegExpExecArray | null;
+
+  while ((articleMatch = articleRegex.exec(xml)) !== null) {
+    const block = articleMatch[1];
+
+    // Match the primary MedlineCitation PMID (avoiding ReferenceList PMIDs)
+    const citationMatch = block.match(
+      /<MedlineCitation\b[^>]*>[\s\S]*?<PMID[^>]*>(\d+)<\/PMID>/
+    );
+    const pmid = citationMatch?.[1];
+    if (!pmid) continue;
+
+    // Extract structured or unstructured abstract sections
+    let abstractText: string | null = null;
+    const abstractSectionMatch = block.match(/<Abstract>([\s\S]*?)<\/Abstract>/);
+    if (abstractSectionMatch) {
+      const abstractParts: string[] = [];
+      const textRegex =
+        /<AbstractText(?:\s+[^>]*?Label="([^"]+)")?[^>]*>([\s\S]*?)<\/AbstractText>/g;
+      let partMatch: RegExpExecArray | null;
+      while ((partMatch = textRegex.exec(abstractSectionMatch[1])) !== null) {
+        const label = partMatch[1]?.trim();
+        const body = stripXmlTags(partMatch[2] || '');
+        if (!body) continue;
+        abstractParts.push(label ? `${label}: ${body}` : body);
+      }
+      if (abstractParts.length > 0) {
+        const joined = abstractParts.join(' ').trim();
+        abstractText = joined.length > 1800 ? `${joined.slice(0, 1800)}…` : joined;
+      }
+    }
+
+    // Extract publication types (e.g., Randomized Controlled Trial, Review, Case Reports)
+    const publicationTypes: string[] = [];
+    const pubTypeListMatch = block.match(
+      /<PublicationTypeList>([\s\S]*?)<\/PublicationTypeList>/
+    );
+    if (pubTypeListMatch) {
+      const pubTypeRegex = /<PublicationType[^>]*>([\s\S]*?)<\/PublicationType>/g;
+      let ptMatch: RegExpExecArray | null;
+      while ((ptMatch = pubTypeRegex.exec(pubTypeListMatch[1])) !== null) {
+        const cleanType = stripXmlTags(ptMatch[1] || '');
+        if (cleanType && !publicationTypes.includes(cleanType)) {
+          publicationTypes.push(cleanType);
+        }
+      }
+    }
+
+    map.set(pmid, { abstractText, publicationTypes });
+  }
+
+  return map;
+}
+
+/**
+ * Fetches abstracts and publication types in a single batched efetch.fcgi XML
+ * request across all retrieved PMIDs to minimize NCBI traffic and latency.
+ */
+export async function fetchPubMedAbstractsByPmids(
+  pmids: string[]
+): Promise<Map<string, PubmedAbstractMetadata>> {
+  const uniquePmids = Array.from(
+    new Set(pmids.filter((id) => /^\d+$/.test(id.trim())))
+  );
+  const resultMap = new Map<string, PubmedAbstractMetadata>();
+  if (uniquePmids.length === 0) return resultMap;
+
+  const batchSize = 40;
+  for (let i = 0; i < uniquePmids.length; i += batchSize) {
+    const batch = uniquePmids.slice(i, i + batchSize);
+    try {
+      await waitForRateLimit();
+      const efetchUrl = `${config.apis.pubmedBaseUrl}/efetch.fcgi?${buildEutilsParams(
+        { id: batch.join(',') },
+        'xml'
+      )}`;
+      const xml = await fetchTextWithRetry({
+        service: 'PubMed',
+        url: efetchUrl,
+      });
+      const parsed = parsePubmedEfetchXml(xml);
+      for (const [pmid, meta] of parsed.entries()) {
+        resultMap.set(pmid, meta);
+      }
+    } catch (err) {
+      logger.warn('pubmedService', 'Batched PubMed efetch abstract retrieval failed', {
+        batchCount: batch.length,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return resultMap;
 }
 
 export interface PubmedLiteratureResult {
@@ -169,15 +305,19 @@ export async function searchCandidateLiterature(params: {
     if (!record || Array.isArray(record)) continue;
 
     const doiEntry = record.articleids?.find((a) => a.idtype === 'doi');
+    const pubDate = record.pubdate || 'Date unavailable';
     retrievedReferences.push({
       pmid,
       title: (record.title || 'Untitled PubMed record').replace(/\s+/g, ' ').trim(),
       authors: (record.authors ?? []).slice(0, 4).map((a) => a.name),
       journal: record.source || 'Unknown Journal',
-      pubDate: record.pubdate || 'Date unavailable',
+      pubDate,
+      year: extractPublicationYear(pubDate),
       doi: doiEntry?.value ?? null,
       pubmedUrl: `${config.apis.pubmedWebBaseUrl}/${encodeURIComponent(pmid)}/`,
       queryScope,
+      abstractText: null,
+      publicationTypes: [],
     });
   }
 

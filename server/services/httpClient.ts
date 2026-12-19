@@ -144,3 +144,88 @@ export async function fetchJsonWithRetry<T>(options: FetchJsonOptions): Promise<
 
   throw lastError ?? new ExternalApiError(options.service, `${options.service} request failed`);
 }
+
+export async function fetchTextWithRetry(options: FetchJsonOptions): Promise<string> {
+  const timeoutMs = options.timeoutMs ?? config.limits.httpTimeoutMs;
+  const maxRetries = options.maxRetries ?? config.limits.httpMaxRetries;
+
+  let lastError: ExternalApiError | null = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const response = await fetch(options.url, {
+        method: options.method ?? 'GET',
+        headers: {
+          Accept: 'application/xml, text/xml, text/plain;q=0.9',
+          'User-Agent': 'DrugNova/0.1 (Biomedical Repurposing Research Platform)',
+          ...(options.headers ?? {}),
+        },
+        body: options.body,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const bodyPreview = (await response.text().catch(() => '')).slice(0, 240);
+        const err = new ExternalApiError(
+          options.service,
+          `${options.service} returned HTTP ${response.status}: ${bodyPreview || response.statusText}`,
+          { statusCode: response.status }
+        );
+
+        if (isRetryableStatus(response.status) && attempt < maxRetries) {
+          lastError = err;
+          const backoffMs = 450 * Math.pow(2, attempt);
+          logger.warn('httpClient', `Retrying ${options.service} text request after HTTP ${response.status}`, {
+            attempt: attempt + 1,
+            backoffMs,
+          });
+          await sleep(backoffMs);
+          continue;
+        }
+
+        throw err;
+      }
+
+      return await response.text();
+    } catch (error) {
+      if (error instanceof ExternalApiError) {
+        throw error;
+      }
+
+      const isAbort =
+        error instanceof Error &&
+        (error.name === 'AbortError' || error.message.toLowerCase().includes('aborted'));
+
+      lastError = new ExternalApiError(
+        options.service,
+        isAbort
+          ? `${options.service} request timed out after ${timeoutMs}ms`
+          : `${options.service} network request failed: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+        { isTimeout: isAbort, cause: error }
+      );
+
+      if (attempt < maxRetries) {
+        const backoffMs = 450 * Math.pow(2, attempt);
+        logger.warn('httpClient', `Retrying ${options.service} text request after transport error`, {
+          attempt: attempt + 1,
+          isTimeout: isAbort,
+          backoffMs,
+        });
+        await sleep(backoffMs);
+        continue;
+      }
+
+      throw lastError;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw lastError ?? new ExternalApiError(options.service, `${options.service} request failed`);
+}
+

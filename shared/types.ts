@@ -40,6 +40,27 @@ export interface DiseaseSearchOption {
   alternateIds?: string[];
 }
 
+export type OntologyCrossRefRelation =
+  | 'cross_referenced_efo'
+  | 'cross_referenced_mondo'
+  | 'broader_or_related_term'
+  | 'alternate_search_match';
+
+export interface OntologyCrossRef {
+  id: string;
+  label: string;
+  associationCount: number;
+  relation: OntologyCrossRefRelation;
+}
+
+export interface OntologyResolution {
+  primaryId: string;
+  primaryLabel: string;
+  primaryAssociationCount: number;
+  crossRefs: OntologyCrossRef[];
+  selectionReason: string;
+}
+
 export interface DiseaseProfile {
   requestedName: string;
   primaryId: string;
@@ -51,6 +72,7 @@ export interface DiseaseProfile {
   totalAssociatedTargets: number;
   sourceUrl: string;
   verificationNote: string;
+  ontologyResolution: OntologyResolution;
 }
 
 export interface TargetEvidenceDatatype {
@@ -71,6 +93,30 @@ export interface TargetTractability {
   value: boolean;
 }
 
+export type TargetEvidenceDimensionState =
+  | 'strong'
+  | 'moderate'
+  | 'limited'
+  | 'none';
+
+export interface TargetEvidenceDimension {
+  /** Discrete categorical state — never collapsed into an arbitrary composite score */
+  state: TargetEvidenceDimensionState;
+  /** Human-readable discrete status label for this independent dimension */
+  label: string;
+  /** Concise explanation grounded strictly in retrieved Open Targets data */
+  detail: string;
+}
+
+export interface TargetEvidenceProfile {
+  geneticEvidence: TargetEvidenceDimension;
+  molecularEvidence: TargetEvidenceDimension;
+  pathwayRelevance: TargetEvidenceDimension;
+  clinicalPrecedent: TargetEvidenceDimension;
+  tractability: TargetEvidenceDimension;
+  evidenceDiversity: TargetEvidenceDimension;
+}
+
 export interface BiologicalTarget {
   ensemblId: string;
   approvedSymbol: string;
@@ -79,8 +125,11 @@ export interface BiologicalTarget {
   uniprotId: string | null;
   associationRank: number;
   evidenceDatatypes: TargetEvidenceDatatype[];
+  evidenceDatasources: string[];
   pathways: TargetPathway[];
   tractabilitySummary: string[];
+  tractabilityBuckets: TargetTractability[];
+  evidenceProfile: TargetEvidenceProfile;
   source: 'Open Targets';
   sourceUrl: string;
 }
@@ -92,14 +141,29 @@ export interface DrugIndicationRecord {
   maxPhaseForInd: number | null;
 }
 
-export interface DrugTargetMechanism {
+export type DrugTargetEdgeSourceType =
+  | 'direct_binding_assay'
+  | 'curated_mechanism_of_action'
+  | 'clinical_precedence'
+  | 'literature_co_occurrence'
+  | 'inferred_fallback';
+
+export interface DrugTargetEdge {
+  /** Deterministic composite edge key: `${chemblId}:${targetEnsg}:${mechanismOfAction}` */
+  edgeId: string;
+  chemblId: string;
   targetChemblId: string;
   targetPrefName: string;
   targetSymbol: string;
-  targetEnsemblId: string;
+  targetEnsg: string;
+  targetName: string;
   uniprotId: string | null;
+  targetAssociationRank: number;
+  /** Provenance category governing interaction terminology (never conflates MoA with binding assays) */
+  sourceType: DrugTargetEdgeSourceType;
   mechanismOfAction: string;
   actionType: string | null;
+  /** Raw ChEMBL /mechanism.json direct_interaction curation flag (not a binding assay measurement) */
   directInteraction: boolean | null;
   mechanismComment: string | null;
   mechanismRefs: Array<{
@@ -107,6 +171,10 @@ export interface DrugTargetMechanism {
     refId: string;
     refUrl: string | null;
   }>;
+  /** Open Targets target-disease context for this edge's target */
+  evidenceDatatypes: string[];
+  pathways: string[];
+  openTargetsUrl: string;
 }
 
 export interface LiteratureReference {
@@ -115,9 +183,42 @@ export interface LiteratureReference {
   authors: string[];
   journal: string;
   pubDate: string;
+  year: string;
   doi: string | null;
   pubmedUrl: string;
   queryScope: 'drug_and_disease' | 'target_and_disease';
+  abstractText?: string | null;
+  publicationTypes?: string[];
+}
+
+export type PubMedDiseaseMatch =
+  | 'direct'
+  | 'related_condition'
+  | 'off_target'
+  | 'unclear';
+
+export type PubMedEvidenceClass =
+  | 'clinical_trial_or_interventional'
+  | 'observational_disease_cohort'
+  | 'safety_or_adverse_event'
+  | 'preclinical_or_mechanistic'
+  | 'review_or_editorial'
+  | 'off_disease_or_unrelated';
+
+export interface ClassifiedPubMedRecord {
+  pmid: string;
+  title: string;
+  journal: string;
+  year: string;
+  authors: string[];
+  doi: string | null;
+  pubmedUrl: string;
+  queryScope: 'drug_and_disease' | 'target_and_disease';
+  hasAbstract: boolean;
+  diseaseMatch: PubMedDiseaseMatch;
+  evidenceClass: PubMedEvidenceClass;
+  rationale: string;
+  classificationMethod: 'gemini' | 'deterministic_fallback';
 }
 
 export type EvidenceCategory =
@@ -125,6 +226,41 @@ export type EvidenceCategory =
   | 'Literature-Supported Repurposing Hypothesis'
   | 'Mechanistic Target-Linked Hypothesis'
   | 'Exploratory Preclinical Link';
+
+export type CandidatePriorityTier =
+  | 'existing_treatment'
+  | 'previously_investigated'
+  | 'mechanistic_repurposing_hypothesis'
+  | 'exploratory_preclinical';
+
+export type EvidenceAvailabilityStatus =
+  | 'Retrieved'
+  | 'Limited'
+  | 'Not established'
+  | 'None found'
+  | 'Requires review';
+
+export type EvidenceChecklistRowKey =
+  | 'drug_target_mechanism'
+  | 'target_disease_association'
+  | 'disease_specific_literature'
+  | 'clinical_precedent'
+  | 'safety_concerns';
+
+export interface EvidenceChecklistItem {
+  key: EvidenceChecklistRowKey;
+  label: string;
+  status: EvidenceAvailabilityStatus;
+  detail: string;
+}
+
+export interface CandidateAssessment {
+  tier: CandidatePriorityTier;
+  tierLabel: string;
+  tierRationale: string;
+  evaluatedBeforeGemini: true;
+  evidenceChecklist: EvidenceChecklistItem[];
+}
 
 export interface CandidateEvidenceAssessment {
   category: EvidenceCategory;
@@ -156,30 +292,33 @@ export interface RepurposingCandidate {
   atcClassifications: string[];
   chemblUrl: string;
 
-  /** Layer 1: Established Drug-Target Relationship (ChEMBL) */
-  mechanism: DrugTargetMechanism;
+  /** Layer 1 & 2: Preserved drug-target relationships (ChEMBL + Open Targets) */
+  edges: DrugTargetEdge[];
+  /** Count of unique targetEnsg values across candidate.edges */
+  targetCount: number;
+  /** Count of unique mechanismOfAction strings across candidate.edges */
+  mechanismCount: number;
   knownIndications: DrugIndicationRecord[];
-
-  /** Layer 2: Target-Disease Biological Association (Open Targets) */
-  targetDiseaseContext: {
-    ensemblId: string;
-    approvedSymbol: string;
-    approvedName: string;
-    evidenceDatatypes: string[];
-    pathways: string[];
-    openTargetsUrl: string;
-  };
 
   /** Layer 3: Published Literature Evidence (PubMed) */
   literature: {
+    /** Raw PubMed esearch hit count for the drug + disease query (unclassified) */
     totalDrugDiseaseHits: number;
-    retrievedReferences: LiteratureReference[];
+    /** Count of classified drug+disease records directly matching the target disease (excluding off-disease) */
+    directDiseaseRelevantCount: number;
+    /** Count of classified records flagged as off-disease or unrelated */
+    offDiseaseCount: number;
+    /** Retrieved PubMed records annotated with diseaseMatch, evidenceClass, and rationale */
+    classifiedRecords: ClassifiedPubMedRecord[];
     pubmedSearchUrl: string;
     queryUsed: string;
   };
 
   /** Transparent rule-based categorization & risk flags */
   assessment: CandidateEvidenceAssessment;
+
+  /** Deterministic 4-tier prioritization & 5-row availability checklist evaluated pre-Gemini (P1.2) */
+  candidateAssessment: CandidateAssessment;
 
   /** Clearly separated Gemini interpretation grounded in retrieved records */
   geminiInterpretation: GeminiCandidateInterpretation | null;
@@ -194,12 +333,51 @@ export interface DataSourceAudit {
   note: string;
 }
 
+export interface GroundedSummaryClaim {
+  claim: string;
+  citations: string[];
+}
+
+export interface GroundedContradictoryEvidence {
+  topic: string;
+  conflict: string;
+  citations: string[];
+}
+
+export interface GroundedMissingEvidence {
+  gap: string;
+  citations: string[];
+}
+
+export interface GroundedResearchRecommendation {
+  action: string;
+  rationale: string;
+  citations: string[];
+}
+
+export interface GroundedSynthesisValidation {
+  totalCitationsChecked: number;
+  verifiedCitationCount: number;
+  strippedUngroundedCitations: string[];
+  itemsFlaggedCount: number;
+}
+
+export interface EvidenceLinkedSynthesis {
+  summaryClaims: GroundedSummaryClaim[];
+  contradictoryEvidence: GroundedContradictoryEvidence[];
+  missingEvidence: GroundedMissingEvidence[];
+  researchRecommendations: GroundedResearchRecommendation[];
+  validation: GroundedSynthesisValidation;
+}
+
 export interface ExecutiveSummary {
   /** Strictly factual summary compiled from retrieved API records */
   retrievedFactsSummary: string[];
   /** Clearly labeled Gemini-generated interpretation of retrieved evidence */
   geminiOverview: string | null;
   geminiScientificCaveats: string[];
+  /** Strict 4-section citation-validated Gemini synthesis (P1.3) */
+  evidenceLinkedSynthesis: EvidenceLinkedSynthesis | null;
   geminiStatus: 'completed' | 'unavailable';
   geminiError?: string;
 }
@@ -230,3 +408,63 @@ export type AnalysisStreamEvent =
   | { type: 'log'; message: string; stage: AgentStageId }
   | { type: 'complete'; report: AnalysisReport }
   | { type: 'error'; message: string; code?: string };
+
+/**
+ * Lightweight in-memory Session Knowledge Graph (P2.1) deterministically
+ * derived from a completed AnalysisReport (zero external graph database).
+ */
+export type SessionKGNodeType =
+  | 'Disease'
+  | 'Target'
+  | 'Pathway'
+  | 'Drug'
+  | 'Publication'
+  | 'SafetyFlag';
+
+export type SessionKGPredicate =
+  | 'ASSOCIATED_WITH'
+  | 'PARTICIPATES_IN'
+  | 'TARGETS_WITH_MOA'
+  | 'INDICATED_FOR'
+  | 'SUPPORTED_BY'
+  | 'HAS_SAFETY_FLAG';
+
+export type SessionKGSourceDb = 'Open Targets' | 'ChEMBL' | 'PubMed';
+
+export interface SessionKGNode {
+  id: string;
+  type: SessionKGNodeType;
+  label: string;
+  subtitle?: string;
+  sourceDb: SessionKGSourceDb;
+  externalUrl?: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface SessionKGEdge {
+  id: string;
+  source: string;
+  target: string;
+  predicate: SessionKGPredicate;
+  label: string;
+  sourceDb: SessionKGSourceDb;
+  evidenceType: string;
+  sourceType?: DrugTargetEdgeSourceType;
+  metadata?: Record<string, unknown>;
+}
+
+export interface SessionKGStats {
+  nodeCount: number;
+  edgeCount: number;
+  nodeCountsByType: Record<SessionKGNodeType, number>;
+  edgeCountsByPredicate: Record<SessionKGPredicate, number>;
+}
+
+export interface SessionKnowledgeGraph {
+  runId: string;
+  generatedAt: string;
+  nodes: SessionKGNode[];
+  edges: SessionKGEdge[];
+  stats: SessionKGStats;
+}
+

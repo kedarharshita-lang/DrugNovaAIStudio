@@ -63,6 +63,8 @@ export const config = {
   gemini: {
     apiKey: process.env.GEMINI_API_KEY?.trim() || '',
     model: process.env.GEMINI_MODEL?.trim() || 'gemini-helium',
+    classifierModel:
+      process.env.GEMINI_CLASSIFIER_MODEL?.trim() || 'gemini-3.5-flash-lite',
     timeoutMs: 45_000,
   },
   limits: {

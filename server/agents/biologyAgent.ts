@@ -53,13 +53,20 @@ export async function runBiologyAgent(
   const durationMs = Date.now() - started;
   const uniprotMapped = result.targets.filter((t) => Boolean(t.uniprotId)).length;
 
+  const crossRefSummary =
+    result.disease.ontologyResolution.crossRefs.length > 0
+      ? ` Cross-referenced ${result.disease.ontologyResolution.crossRefs
+          .map((r) => `${r.id} (${r.associationCount.toLocaleString()})`)
+          .join(', ')}.`
+      : '';
+
   const audit: DataSourceAudit = {
     source: 'Open Targets',
     status: result.targets.length > 0 ? 'ok' : 'partial',
     endpoint: config.apis.openTargetsGraphqlUrl,
     recordsRetrieved: result.targets.length,
     durationMs,
-    note: `${result.disease.verificationNote} Retrieved top ${result.targets.length} targets (${uniprotMapped} mapped to UniProt protein IDs).`,
+    note: `${result.disease.ontologyResolution.selectionReason}${crossRefSummary} Retrieved top ${result.targets.length} targets (${uniprotMapped} mapped to UniProt protein IDs).`,
   };
 
   return {

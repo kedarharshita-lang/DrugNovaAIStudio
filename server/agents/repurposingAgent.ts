@@ -23,6 +23,7 @@ export interface RepurposingAgentOutput {
   candidates: ChemblCandidateRecord[];
   targetsQueried: number;
   targetsWithDrugs: number;
+  totalEdgesPreserved: number;
   audit: DataSourceAudit;
   warnings: string[];
 }
@@ -41,6 +42,7 @@ export async function runRepurposingAgent(
       candidates: [],
       targetsQueried: 0,
       targetsWithDrugs: 0,
+      totalEdgesPreserved: 0,
       warnings: ['No disease targets were available to query in ChEMBL.'],
       audit: {
         source: 'ChEMBL',
@@ -60,15 +62,16 @@ export async function runRepurposingAgent(
     source: 'ChEMBL',
     status: result.warnings.length > 0 && result.candidates.length === 0 ? 'unavailable' : result.warnings.length > 0 ? 'partial' : 'ok',
     endpoint: config.apis.chemblBaseUrl,
-    recordsRetrieved: result.candidates.length,
+    recordsRetrieved: result.totalEdgesPreserved,
     durationMs,
-    note: `Queried ${result.targetsQueried} UniProt-mapped targets; found established drug mechanisms on ${result.targetsWithDrugs} targets and selected ${result.candidates.length} named compounds.`,
+    note: `Queried ${result.targetsQueried} UniProt-mapped targets; found established drug mechanisms on ${result.targetsWithDrugs} targets and preserved ${result.totalEdgesPreserved} deduplicated drug–target edges across ${result.candidates.length} named compounds.`,
   };
 
   return {
     candidates: result.candidates,
     targetsQueried: result.targetsQueried,
     targetsWithDrugs: result.targetsWithDrugs,
+    totalEdgesPreserved: result.totalEdgesPreserved,
     audit,
     warnings: result.warnings,
   };
