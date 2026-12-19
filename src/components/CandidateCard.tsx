@@ -34,6 +34,7 @@ import type {
   EvidenceCategory,
   RepurposingCandidate,
 } from '../../shared/types.ts';
+import { Chembl2DStructureToggle } from './Chembl2DStructureToggle.tsx';
 
 interface CandidateCardProps {
   candidate: RepurposingCandidate;
@@ -380,6 +381,13 @@ export function CandidateCard({
             <span className="font-mono text-slate-700">
               {targetSymbolsList.join(', ')}
             </span>
+          </div>
+
+          <div className="pt-1">
+            <Chembl2DStructureToggle
+              chemblId={candidate.moleculeChemblId}
+              drugName={candidate.drugName}
+            />
           </div>
         </div>
 

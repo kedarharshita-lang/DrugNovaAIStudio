@@ -19,6 +19,10 @@ import {
   normalizeAndValidateUniprotId,
   normalizeStructureFormat,
 } from '../services/alphafoldService.ts';
+import {
+  fetchChembl2DStructureImage,
+  validateChemblId,
+} from '../services/chemblImageService.ts';
 import { ExternalApiError, isAbortError } from '../services/httpClient.ts';
 import type { AnalysisRequest, AnalysisStreamEvent } from '../../shared/types.ts';
 
@@ -199,6 +203,71 @@ analysisRouter.get(
       });
       if (!res.writableEnded) {
         res.status(statusCode).json({ error: message });
+      }
+    } finally {
+      cleanup();
+    }
+  }
+);
+
+analysisRouter.get(
+  '/chembl/image/:chemblId',
+  async (req: Request, res: Response) => {
+    const rawChemblId =
+      typeof req.params.chemblId === 'string' ? req.params.chemblId : '';
+    const validChemblId = validateChemblId(rawChemblId);
+
+    if (!validChemblId) {
+      res.status(400).json({
+        available: false,
+        error: 'Invalid ChEMBL ID. Expected format matching /^CHEMBL\\d+$/ (e.g., CHEMBL25).',
+      });
+      return;
+    }
+
+    const { controller, cleanup } = createRequestAbortController(req, res);
+    try {
+      const result = await fetchChembl2DStructureImage(
+        validChemblId,
+        controller.signal
+      );
+
+      if (res.writableEnded) return;
+
+      if (!result.available) {
+        res.status(result.statusCode).json({
+          available: false,
+          chemblId: validChemblId,
+          error: result.reason,
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', result.contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+      );
+      res.setHeader('Cache-Control', 'private, max-age=1800');
+      res.setHeader('X-ChEMBL-Image-Cache', result.cached ? 'HIT' : 'MISS');
+      res.send(result.data);
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        return;
+      }
+      const message =
+        err instanceof Error ? err.message : 'ChEMBL 2D image proxy failed';
+      logger.warn('analysisRoutes', 'ChEMBL 2D image endpoint error', {
+        chemblId: validChemblId,
+        message,
+      });
+      if (!res.writableEnded) {
+        res.status(502).json({
+          available: false,
+          chemblId: validChemblId,
+          error: message,
+        });
       }
     } finally {
       cleanup();

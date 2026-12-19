@@ -42,6 +42,7 @@ import type {
   TargetEvidenceDimension,
 } from '../../shared/types.ts';
 import { AlphaFoldCard } from './AlphaFoldCard.tsx';
+import { Chembl2DStructureToggle } from './Chembl2DStructureToggle.tsx';
 
 interface EvidenceNetworkViewProps {
   report: AnalysisReport;
@@ -1462,6 +1463,12 @@ export function EvidenceNetworkView({
                       {maxPhaseLabel(selectedCandidateRecord.maxPhase)}
                     </span>
                   </div>
+
+                  <Chembl2DStructureToggle
+                    chemblId={selectedCandidateRecord.moleculeChemblId}
+                    drugName={selectedCandidateRecord.drugName}
+                    compact
+                  />
 
                   {selectedSafetyEdges.length > 0 && (
                     <div className="space-y-1.5">
