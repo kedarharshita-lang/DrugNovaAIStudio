@@ -96,6 +96,41 @@ function formatPhase(maxPhase: number | null, firstApprovalYear: number | null):
   return `Clinical Phase ${maxPhase}`;
 }
 
+function formatTrialStatusLabel(status: string): string {
+  return status
+    .toLowerCase()
+    .replace(/_/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+function formatTrialPhaseLabel(phase: string): string {
+  const upper = phase.toUpperCase();
+  if (upper === 'EARLY_PHASE1') return 'Early Phase 1';
+  if (upper === 'NA') return 'Phase N/A';
+  const match = upper.match(/^PHASE(\d)$/);
+  if (match) return `Phase ${match[1]}`;
+  return formatTrialStatusLabel(phase);
+}
+
+function trialStatusBadgeClass(status: string): string {
+  const upper = status.toUpperCase();
+  if (
+    upper === 'RECRUITING' ||
+    upper === 'ACTIVE_NOT_RECRUITING' ||
+    upper === 'ENROLLING_BY_INVITATION' ||
+    upper === 'NOT_YET_RECRUITING'
+  ) {
+    return 'border-emerald-200 bg-emerald-50 text-emerald-800';
+  }
+  if (upper === 'COMPLETED' || upper === 'APPROVED_FOR_MARKETING') {
+    return 'border-cyan-200 bg-cyan-50 text-[#0E7490]';
+  }
+  if (upper === 'TERMINATED' || upper === 'WITHDRAWN' || upper === 'SUSPENDED') {
+    return 'border-rose-200 bg-rose-50 text-rose-800';
+  }
+  return 'border-slate-200 bg-slate-100 text-slate-600';
+}
+
 export function CandidateCard({
   candidate,
   diseaseName,
@@ -257,6 +292,52 @@ export function CandidateCard({
                 <span className="font-semibold text-amber-800">
                   Black Box Warning
                 </span>
+              </>
+            )}
+            {candidate.clinicalTrials && (
+              <>
+                <span className="text-slate-300" aria-hidden="true">
+                  ·
+                </span>
+                {candidate.clinicalTrials.status === 'unavailable' ? (
+                  <span
+                    title={
+                      candidate.clinicalTrials.note ||
+                      'ClinicalTrials.gov API v2 unavailable'
+                    }
+                    className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-500"
+                  >
+                    Trials: Unavailable
+                  </span>
+                ) : (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                      candidate.clinicalTrials.terminatedOrWithdrawnCount > 0 &&
+                      candidate.clinicalTrials.activeCount === 0
+                        ? 'border-rose-200 bg-rose-50 text-rose-800'
+                        : candidate.clinicalTrials.activeCount > 0
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                          : candidate.clinicalTrials.studies.length > 0
+                            ? 'border-cyan-200 bg-cyan-50 text-[#0E7490]'
+                            : 'border-slate-200 bg-slate-50 text-slate-600'
+                    }`}
+                  >
+                    <span>
+                      Trials: {candidate.clinicalTrials.studies.length}
+                    </span>
+                    {candidate.clinicalTrials.activeCount > 0 && (
+                      <span className="text-emerald-700">
+                        ({candidate.clinicalTrials.activeCount} active)
+                      </span>
+                    )}
+                    {candidate.clinicalTrials.terminatedOrWithdrawnCount > 0 && (
+                      <span className="text-rose-700">
+                        ({candidate.clinicalTrials.terminatedOrWithdrawnCount}{' '}
+                        term/withdrawn)
+                      </span>
+                    )}
+                  </span>
+                )}
               </>
             )}
           </div>
@@ -708,6 +789,117 @@ export function CandidateCard({
               )}
             </div>
           </div>
+
+          {/* ClinicalTrials.gov API v2 Reality Check */}
+          {candidate.clinicalTrials && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50/50 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h4 className="text-xs font-semibold text-slate-900">
+                    ClinicalTrials.gov v2 Reality Check
+                  </h4>
+                  {candidate.clinicalTrials.status === 'ok' ? (
+                    <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                      {candidate.clinicalTrials.studies.length}{' '}
+                      {candidate.clinicalTrials.studies.length === 1
+                        ? 'study'
+                        : 'studies'}
+                      {candidate.clinicalTrials.activeCount > 0
+                        ? ` · ${candidate.clinicalTrials.activeCount} active`
+                        : ''}
+                      {candidate.clinicalTrials.completedCount > 0
+                        ? ` · ${candidate.clinicalTrials.completedCount} completed`
+                        : ''}
+                      {candidate.clinicalTrials.terminatedOrWithdrawnCount > 0
+                        ? ` · ${candidate.clinicalTrials.terminatedOrWithdrawnCount} terminated/withdrawn`
+                        : ''}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10.5px] font-semibold text-slate-600">
+                      Unavailable
+                    </span>
+                  )}
+                </div>
+
+                <a
+                  href={candidate.clinicalTrials.searchUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-[#0E7490] hover:underline"
+                >
+                  <span>Search ClinicalTrials.gov</span>
+                  <ExternalLink className="h-2.5 w-2.5" aria-hidden="true" />
+                </a>
+              </div>
+
+              {candidate.clinicalTrials.status === 'unavailable' ? (
+                <p className="text-xs text-slate-500">
+                  {candidate.clinicalTrials.note ||
+                    'ClinicalTrials.gov API v2 lookup was unavailable for this candidate.'}
+                </p>
+              ) : candidate.clinicalTrials.studies.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No registered ClinicalTrials.gov studies returned for{' '}
+                  <span className="font-medium text-slate-700">
+                    {candidate.drugName}
+                  </span>{' '}
+                  in{' '}
+                  <span className="font-medium text-slate-700">
+                    {diseaseName}
+                  </span>
+                  .
+                </p>
+              ) : (
+                <ul className="divide-y divide-slate-200/70">
+                  {candidate.clinicalTrials.studies.map((study) => (
+                    <li
+                      key={study.nctId}
+                      className="py-2 first:pt-0 last:pb-0 flex flex-col gap-1 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <a
+                            href={study.studyUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#0E7490] hover:underline"
+                          >
+                            <span>{study.nctId}</span>
+                            <ExternalLink
+                              className="h-2.5 w-2.5"
+                              aria-hidden="true"
+                            />
+                          </a>
+                          <span
+                            className={`inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${trialStatusBadgeClass(
+                              study.overallStatus
+                            )}`}
+                          >
+                            {formatTrialStatusLabel(study.overallStatus)}
+                          </span>
+                          {study.phases.length > 0 && (
+                            <span className="font-mono text-[10.5px] text-slate-600">
+                              {study.phases
+                                .map(formatTrialPhaseLabel)
+                                .join(' / ')}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] leading-snug text-slate-700">
+                          {study.briefTitle}
+                        </p>
+                      </div>
+                      {study.startDate && (
+                        <span className="font-mono text-[10.5px] text-slate-400 tabular-nums whitespace-nowrap shrink-0">
+                          Started {study.startDate}
+                        </span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
 
           {/* Evidence Assessment, Limitations & Risk Flags */}
           <div className="border-t border-slate-200 pt-5 grid grid-cols-1 gap-6 lg:grid-cols-2">

@@ -368,6 +368,9 @@ function getCitationExternalUrl(citation: string): string | null {
   if (pmidMatch) {
     return `https://pubmed.ncbi.nlm.nih.gov/${encodeURIComponent(pmidMatch[1])}/`;
   }
+  if (/^NCT\d{8}$/i.test(clean)) {
+    return `https://clinicaltrials.gov/study/${encodeURIComponent(clean.toUpperCase())}`;
+  }
   if (/^(MONDO|EFO|Orphanet|HP|DOID)[:_]\d+$/i.test(clean)) {
     return `https://platform.opentargets.org/disease/${encodeURIComponent(
       clean.replace(':', '_')

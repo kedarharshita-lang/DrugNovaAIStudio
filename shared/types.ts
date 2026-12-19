@@ -277,6 +277,58 @@ export interface GeminiCandidateInterpretation {
   keyUncertainties: string;
 }
 
+export interface ClinicalTrialStudy {
+  nctId: string;
+  briefTitle: string;
+  overallStatus: string;
+  phases: string[];
+  startDate: string | null;
+  studyUrl: string;
+}
+
+export interface CandidateClinicalTrialsSummary {
+  status: 'ok' | 'unavailable';
+  studies: ClinicalTrialStudy[];
+  activeCount: number;
+  completedCount: number;
+  terminatedOrWithdrawnCount: number;
+  highestPhase: string | null;
+  searchUrl: string;
+  note?: string;
+}
+
+export interface AlphaFoldStructureMetadata {
+  available: boolean;
+  uniprotAccession: string;
+  entryId: string | null;
+  modelEntityId: string | null;
+  sequenceStart: number | null;
+  sequenceEnd: number | null;
+  globalMetricValue: number | null;
+  pdbUrl: string | null;
+  cifUrl: string | null;
+  entryUrl: string;
+  cached?: boolean;
+  unavailableReason?: string;
+}
+
+export interface ReactomeEnrichedPathway {
+  stId: string;
+  name: string;
+  found: number;
+  total: number;
+  pValue: number | null;
+  fdr: number | null;
+  reactomeUrl: string;
+}
+
+export interface ReactomeEnrichmentSummary {
+  status: 'ok' | 'unavailable';
+  submittedIdentifiersCount: number;
+  pathways: ReactomeEnrichedPathway[];
+  note?: string;
+}
+
 export interface RepurposingCandidate {
   moleculeChemblId: string;
   drugName: string;
@@ -314,6 +366,9 @@ export interface RepurposingCandidate {
     queryUsed: string;
   };
 
+  /** Optional additive ClinicalTrials.gov API v2 trial reality check */
+  clinicalTrials?: CandidateClinicalTrialsSummary;
+
   /** Transparent rule-based categorization & risk flags */
   assessment: CandidateEvidenceAssessment;
 
@@ -324,9 +379,18 @@ export interface RepurposingCandidate {
   geminiInterpretation: GeminiCandidateInterpretation | null;
 }
 
+export type DataSourceName =
+  | 'Open Targets'
+  | 'ChEMBL'
+  | 'PubMed'
+  | 'Gemini'
+  | 'ClinicalTrials.gov v2'
+  | 'AlphaFold DB v6'
+  | 'Reactome AnalysisService';
+
 export interface DataSourceAudit {
-  source: 'Open Targets' | 'ChEMBL' | 'PubMed' | 'Gemini';
-  status: 'ok' | 'partial' | 'unavailable';
+  source: DataSourceName;
+  status: 'ok' | 'partial' | 'skipped' | 'unavailable';
   endpoint: string;
   recordsRetrieved: number;
   durationMs: number;
@@ -388,6 +452,8 @@ export interface AnalysisReport {
   disease: DiseaseProfile;
   targets: BiologicalTarget[];
   candidates: RepurposingCandidate[];
+  /** Optional additive Reactome AnalysisService pathway over-representation results */
+  reactomeEnrichment?: ReactomeEnrichmentSummary;
   executiveSummary: ExecutiveSummary;
   stages: AgentStageProgress[];
   audits: DataSourceAudit[];
@@ -426,10 +492,16 @@ export type SessionKGPredicate =
   | 'PARTICIPATES_IN'
   | 'TARGETS_WITH_MOA'
   | 'INDICATED_FOR'
+  | 'IN_TRIAL_FOR'
   | 'SUPPORTED_BY'
   | 'HAS_SAFETY_FLAG';
 
-export type SessionKGSourceDb = 'Open Targets' | 'ChEMBL' | 'PubMed';
+export type SessionKGSourceDb =
+  | 'Open Targets'
+  | 'ChEMBL'
+  | 'PubMed'
+  | 'ClinicalTrials.gov v2'
+  | 'Reactome';
 
 export interface SessionKGNode {
   id: string;

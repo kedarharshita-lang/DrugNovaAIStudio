@@ -5,7 +5,7 @@
  * and a subtle 2px cyan-to-amber bottom accent line.
  */
 
-import { Download, Loader2, Play, Printer } from 'lucide-react';
+import { Download, Play, Printer, Square } from 'lucide-react';
 
 export type AppViewId =
   | 'workspace'
@@ -27,6 +27,7 @@ interface HeaderProps {
   activeView: AppViewId;
   counts?: HeaderCounts;
   onRunAnalysis: () => void;
+  onStopAnalysis: () => void;
   onSelectView: (view: AppViewId) => void;
   onExportJson?: () => void;
   onPrintPdf?: () => void;
@@ -129,6 +130,7 @@ export function Header({
   activeView,
   counts,
   onRunAnalysis,
+  onStopAnalysis,
   onSelectView,
   onExportJson,
   onPrintPdf,
@@ -221,27 +223,32 @@ export function Header({
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onRunAnalysis}
-            disabled={isRunning}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#0F172A] px-3.5 py-2 text-xs sm:text-sm font-medium text-white transition-colors hover:bg-[#0E7490] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {isRunning ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                <span>Analyzing...</span>
-              </>
-            ) : (
-              <>
-                <Play
-                  className="h-3.5 w-3.5 fill-current text-amber-400"
-                  aria-hidden="true"
-                />
-                <span>Run Analysis</span>
-              </>
-            )}
-          </button>
+          {isRunning ? (
+            <button
+              type="button"
+              onClick={onStopAnalysis}
+              title="Stop the active multi-agent analysis"
+              className="inline-flex items-center gap-2 rounded-lg bg-rose-600 px-3.5 py-2 text-xs sm:text-sm font-medium text-white transition-colors hover:bg-rose-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Square
+                className="h-3.5 w-3.5 fill-current"
+                aria-hidden="true"
+              />
+              <span>Stop Analysis</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onRunAnalysis}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#0F172A] px-3.5 py-2 text-xs sm:text-sm font-medium text-white transition-colors hover:bg-[#0E7490] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Play
+                className="h-3.5 w-3.5 fill-current text-amber-400"
+                aria-hidden="true"
+              />
+              <span>Run Analysis</span>
+            </button>
+          )}
         </div>
       </div>
 

@@ -8,11 +8,14 @@
 
 import { config } from '../config.ts';
 import { logger } from '../logger.ts';
+import { throwIfAborted } from '../services/httpClient.ts';
 import { fetchDiseaseAndTargets } from '../services/openTargetsService.ts';
+import { fetchReactomePathwayEnrichment } from '../services/reactomeService.ts';
 import type {
   BiologicalTarget,
   DataSourceAudit,
   DiseaseProfile,
+  ReactomeEnrichmentSummary,
 } from '../../shared/types.ts';
 
 export interface BiologyAgentInput {
@@ -21,18 +24,22 @@ export interface BiologyAgentInput {
   efoId?: string;
   mondoId?: string;
   maxTargets: number;
+  signal?: AbortSignal;
 }
 
 export interface BiologyAgentOutput {
   disease: DiseaseProfile;
   targets: BiologicalTarget[];
+  reactomeEnrichment: ReactomeEnrichmentSummary;
   audit: DataSourceAudit;
+  reactomeAudit: DataSourceAudit;
   warnings: string[];
 }
 
 export async function runBiologyAgent(
   input: BiologyAgentInput
 ): Promise<BiologyAgentOutput> {
+  throwIfAborted(input.signal);
   const started = Date.now();
   logger.info('biologyAgent', 'Retrieving disease targets from Open Targets', {
     diseaseName: input.diseaseName,
@@ -48,7 +55,9 @@ export async function runBiologyAgent(
     efoId: input.efoId,
     mondoId: input.mondoId,
     maxTargets: input.maxTargets,
+    signal: input.signal,
   });
+  throwIfAborted(input.signal);
 
   const durationMs = Date.now() - started;
   const uniprotMapped = result.targets.filter((t) => Boolean(t.uniprotId)).length;
@@ -69,10 +78,31 @@ export async function runBiologyAgent(
     note: `${result.disease.ontologyResolution.selectionReason}${crossRefSummary} Retrieved top ${result.targets.length} targets (${uniprotMapped} mapped to UniProt protein IDs).`,
   };
 
+  // Additive non-blocking Reactome pathway over-representation enrichment
+  const reactomeResult = await fetchReactomePathwayEnrichment(
+    result.targets,
+    input.signal
+  );
+  throwIfAborted(input.signal);
+  const reactomeAudit: DataSourceAudit = {
+    source: 'Reactome AnalysisService',
+    status: reactomeResult.enrichment.status === 'ok' ? 'ok' : 'unavailable',
+    endpoint: reactomeResult.endpoint,
+    recordsRetrieved: reactomeResult.enrichment.pathways.length,
+    durationMs: reactomeResult.durationMs,
+    note:
+      reactomeResult.enrichment.status === 'ok'
+        ? `Submitted ${reactomeResult.enrichment.submittedIdentifiersCount} target identifiers; retrieved ${reactomeResult.enrichment.pathways.length} statistically over-represented Reactome pathways.`
+        : reactomeResult.enrichment.note ||
+          'Reactome AnalysisService unavailable during Stage 2 enrichment.',
+  };
+
   return {
     disease: result.disease,
     targets: result.targets,
+    reactomeEnrichment: reactomeResult.enrichment,
     audit,
+    reactomeAudit,
     warnings: result.warnings,
   };
 }

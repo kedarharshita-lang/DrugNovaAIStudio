@@ -31,7 +31,7 @@ export interface RawEvidenceLinkedSynthesis {
 }
 
 const INLINE_ID_REGEX =
-  /\b(ENSG\d{6,}|CHEMBL\d+|PMID\s*:\s*\d+|(?:MONDO|EFO|ORPHANET|HP|DOID)[:_]\d+)\b/gi;
+  /\b(ENSG\d{6,}|CHEMBL\d+|PMID\s*:\s*\d+|NCT\d{8}|(?:MONDO|EFO|ORPHANET|HP|DOID)[:_]\d+)\b/gi;
 
 /**
  * Normalizes known biomedical identifiers into canonical lookup keys so
@@ -112,6 +112,12 @@ export function buildRetrievedCitationAllowlist(params: {
       if (rec.pmid) {
         const canonical = `PMID:${rec.pmid.trim()}`;
         allowlist.set(normalizeCitationKey(canonical), canonical);
+      }
+    }
+    for (const study of candidate.clinicalTrials?.studies ?? []) {
+      const nctId = study.nctId?.trim().toUpperCase();
+      if (nctId && /^NCT\d{8}$/.test(nctId)) {
+        allowlist.set(normalizeCitationKey(nctId), nctId);
       }
     }
   }

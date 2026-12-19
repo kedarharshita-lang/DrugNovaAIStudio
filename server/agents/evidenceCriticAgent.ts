@@ -22,8 +22,11 @@ import {
   type PubMedClassificationItem,
 } from '../services/pubmedClassifierService.ts';
 import { buildDeterministicCandidateAssessment } from '../services/candidateAssessmentService.ts';
+import { fetchCandidateClinicalTrials } from '../services/clinicalTrialsService.ts';
+import { isAbortError, throwIfAborted } from '../services/httpClient.ts';
 import type {
   BiologicalTarget,
+  CandidateClinicalTrialsSummary,
   CandidateEvidenceAssessment,
   CandidatePriorityTier,
   ClassifiedPubMedRecord,
@@ -37,11 +40,13 @@ export interface EvidenceCriticInput {
   disease: DiseaseProfile;
   targets: BiologicalTarget[];
   chemblCandidates: ChemblCandidateRecord[];
+  signal?: AbortSignal;
 }
 
 export interface EvidenceCriticOutput {
   candidates: RepurposingCandidate[];
   audit: DataSourceAudit;
+  clinicalTrialsAudit: DataSourceAudit;
   warnings: string[];
 }
 
@@ -325,6 +330,7 @@ export async function runEvidenceCriticAgent(
   let pubmedErrors = 0;
 
   for (const chembl of input.chemblCandidates) {
+    throwIfAborted(input.signal);
     if (chembl.edges.length === 0) continue;
 
     const seenEnsg = new Set<string>();
@@ -353,9 +359,13 @@ export async function runEvidenceCriticAgent(
         targetSymbol: primaryTargetSymbol,
         diseaseName: input.disease.requestedName,
         alternateDiseaseName: input.disease.resolvedName,
+        signal: input.signal,
       });
       totalPubmedRefsRetrieved += rawLit.retrievedReferences.length;
     } catch (err) {
+      if (isAbortError(err) || input.signal?.aborted) {
+        throw err;
+      }
       pubmedErrors += 1;
       warnings.push(
         `PubMed query failed for ${chembl.drugName}: ${
@@ -368,10 +378,14 @@ export async function runEvidenceCriticAgent(
   }
 
   // Step 2: Fetch abstracts & publication types in ONE batched PubMed efetch XML call
+  throwIfAborted(input.signal);
   const allRetrievedPmids = pending.flatMap((p) =>
     p.rawLit.retrievedReferences.map((r) => r.pmid)
   );
-  const abstractsByPmid = await fetchPubMedAbstractsByPmids(allRetrievedPmids);
+  const abstractsByPmid = await fetchPubMedAbstractsByPmids(
+    allRetrievedPmids,
+    input.signal
+  );
 
   const classificationItems: PubMedClassificationItem[] = [];
   for (const entry of pending) {
@@ -394,9 +408,11 @@ export async function runEvidenceCriticAgent(
   }
 
   // Step 3: Classify retrieved PMIDs via lightweight Gemini model (with deterministic fallback)
+  throwIfAborted(input.signal);
   const classificationResult = await classifyPubMedRecords({
     disease: input.disease,
     items: classificationItems,
+    signal: input.signal,
   });
 
   if (classificationResult.warning) {
@@ -495,6 +511,84 @@ export async function runEvidenceCriticAgent(
     return b.literature.totalDrugDiseaseHits - a.literature.totalDrugDiseaseHits;
   });
 
+  // Step 5: Additive non-blocking ClinicalTrials.gov v2 reality check (bounded concurrency = 3)
+  throwIfAborted(input.signal);
+  const trialsStartedAt = Date.now();
+  const clinicalTrialsByChembl = new Map<string, CandidateClinicalTrialsSummary>();
+  const CONCURRENCY = 3;
+  let nextIdx = 0;
+
+  const runTrialWorker = async () => {
+    while (nextIdx < evaluatedCandidates.length) {
+      throwIfAborted(input.signal);
+      const idx = nextIdx;
+      nextIdx += 1;
+      const cand = evaluatedCandidates[idx];
+      if (!cand) continue;
+      const summary = await fetchCandidateClinicalTrials(
+        input.disease.requestedName || input.disease.resolvedName,
+        cand.drugName,
+        input.signal
+      );
+      clinicalTrialsByChembl.set(cand.moleculeChemblId, summary);
+    }
+  };
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(CONCURRENCY, evaluatedCandidates.length) },
+      () => runTrialWorker()
+    )
+  );
+  throwIfAborted(input.signal);
+
+  let totalTrialsRetrieved = 0;
+  let trialsSucceeded = 0;
+  let trialsUnavailable = 0;
+  let candidatesWithTrials = 0;
+
+  for (const cand of evaluatedCandidates) {
+    const summary = clinicalTrialsByChembl.get(cand.moleculeChemblId);
+    if (summary) {
+      cand.clinicalTrials = summary;
+      if (summary.status === 'ok') {
+        trialsSucceeded += 1;
+        totalTrialsRetrieved += summary.studies.length;
+        if (summary.studies.length > 0) {
+          candidatesWithTrials += 1;
+        }
+      } else {
+        trialsUnavailable += 1;
+      }
+    }
+  }
+
+  const clinicalTrialsDurationMs = Date.now() - trialsStartedAt;
+  const clinicalTrialsAudit: DataSourceAudit = {
+    source: 'ClinicalTrials.gov v2',
+    status:
+      evaluatedCandidates.length === 0
+        ? 'skipped'
+        : trialsSucceeded === 0 && trialsUnavailable > 0
+          ? 'unavailable'
+          : trialsUnavailable > 0
+            ? 'partial'
+            : 'ok',
+    endpoint: `${config.apis.clinicalTrialsBaseUrl}/studies`,
+    recordsRetrieved: totalTrialsRetrieved,
+    durationMs: clinicalTrialsDurationMs,
+    note:
+      evaluatedCandidates.length === 0
+        ? 'No candidates available for ClinicalTrials.gov v2 lookup.'
+        : trialsSucceeded === 0 && trialsUnavailable > 0
+          ? `ClinicalTrials.gov v2 unavailable for all ${trialsUnavailable} candidate lookups; continuing without blocking report.`
+          : `Retrieved ${totalTrialsRetrieved} deduplicated NCT studies across ${candidatesWithTrials} of ${evaluatedCandidates.length} candidates${
+              trialsUnavailable > 0
+                ? ` (${trialsUnavailable} lookup${trialsUnavailable === 1 ? '' : 's'} unavailable)`
+                : ''
+            }.`,
+  };
+
   const durationMs = Date.now() - started;
   const classifierNote = classificationResult.classifierModelUsed
     ? `Classified ${classificationResult.geminiClassifiedCount} abstract-backed PMIDs via ${classificationResult.classifierModelUsed} and ${classificationResult.fallbackClassifiedCount} via deterministic fallback (${totalDirectRelevantRecords} direct disease-relevant, ${totalOffDiseaseRecords} off-disease flagged).`
@@ -519,6 +613,7 @@ export async function runEvidenceCriticAgent(
   return {
     candidates: evaluatedCandidates,
     audit,
+    clinicalTrialsAudit,
     warnings,
   };
 }

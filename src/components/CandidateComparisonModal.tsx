@@ -108,6 +108,15 @@ function formatMaxPhase(maxPhase: number | null): string {
   return `Phase ${maxPhase}`;
 }
 
+function formatTrialPhase(phase: string | null): string {
+  if (!phase) return 'Phase N/A';
+  const upper = phase.toUpperCase();
+  if (upper === 'EARLY_PHASE1') return 'Early Phase 1';
+  if (upper === 'NA') return 'Phase N/A';
+  const m = upper.match(/^PHASE(\d)$/);
+  return m ? `Phase ${m[1]}` : upper;
+}
+
 /**
  * Summarizes each of the 6 independent dimensions across all targets linked to
  * a candidate by selecting the strongest retrieved discrete state per dimension
@@ -538,7 +547,92 @@ export function CandidateComparisonModal({
                 })}
               </tr>
 
-              {/* Row 7: 5-Row Evidence Availability Checklist */}
+              {/* Row 7: Clinical Trials (ClinicalTrials.gov v2) */}
+              <tr className="align-top">
+                <th className="bg-slate-50/50 px-5 py-3.5 font-semibold text-slate-700">
+                  Clinical Trials
+                  <span className="mt-0.5 block text-[10.5px] font-normal text-slate-400">
+                    ClinicalTrials.gov v2
+                  </span>
+                </th>
+                {candidates.map((c) => {
+                  const ct = c.clinicalTrials;
+                  if (!ct || ct.status === 'unavailable') {
+                    return (
+                      <td
+                        key={c.moleculeChemblId}
+                        className="px-4 py-3.5 border-l border-slate-100"
+                      >
+                        <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10.5px] font-semibold text-slate-600">
+                          Unavailable
+                        </span>
+                      </td>
+                    );
+                  }
+                  if (ct.studies.length === 0) {
+                    return (
+                      <td
+                        key={c.moleculeChemblId}
+                        className="px-4 py-3.5 border-l border-slate-100 text-[11px] text-slate-500"
+                      >
+                        0 trials retrieved for this drug–disease pair.
+                      </td>
+                    );
+                  }
+                  return (
+                    <td
+                      key={c.moleculeChemblId}
+                      className="px-4 py-3.5 border-l border-slate-100 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono tabular-nums">
+                        <span className="text-sm font-bold text-[#0F172A]">
+                          {ct.studies.length}
+                        </span>
+                        <span className="text-[11px] font-semibold text-[#0E7490]">
+                          {formatTrialPhase(ct.highestPhase)}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 text-[10.5px] tabular-nums">
+                        {ct.activeCount > 0 && (
+                          <span className="rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 font-semibold text-emerald-800">
+                            {ct.activeCount} active
+                          </span>
+                        )}
+                        {ct.completedCount > 0 && (
+                          <span className="rounded-full border border-cyan-200 bg-cyan-50 px-1.5 py-0.5 font-semibold text-[#0E7490]">
+                            {ct.completedCount} completed
+                          </span>
+                        )}
+                        {ct.terminatedOrWithdrawnCount > 0 && (
+                          <span className="rounded-full border border-rose-200 bg-rose-50 px-1.5 py-0.5 font-semibold text-rose-800">
+                            {ct.terminatedOrWithdrawnCount} term/withdrawn
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {ct.studies.slice(0, 3).map((study) => (
+                          <a
+                            key={study.nctId}
+                            href={study.studyUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={`${study.overallStatus} — ${study.briefTitle}`}
+                            className="inline-flex items-center gap-0.5 rounded-full border border-cyan-200/80 bg-cyan-50/70 px-2 py-0.5 font-mono text-[10px] font-medium text-[#0E7490] hover:underline"
+                          >
+                            <span>{study.nctId}</span>
+                            <ExternalLink
+                              className="h-2.5 w-2.5"
+                              aria-hidden="true"
+                            />
+                          </a>
+                        ))}
+                      </div>
+                    </td>
+                  );
+                })}
+              </tr>
+
+              {/* Row 8: 5-Row Evidence Availability Checklist */}
               <tr className="align-top">
                 <th className="bg-slate-50/50 px-5 py-3.5 font-semibold text-slate-700">
                   Evidence Checklist
@@ -578,7 +672,8 @@ export function CandidateComparisonModal({
         <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50/80 px-6 py-3 text-xs text-slate-500">
           <span>
             Comparing {candidates.length} candidates side by side · All fields
-            sourced directly from Open Targets, ChEMBL, and PubMed.
+            sourced directly from Open Targets, ChEMBL, PubMed, and
+            ClinicalTrials.gov v2.
           </span>
           <button
             type="button"

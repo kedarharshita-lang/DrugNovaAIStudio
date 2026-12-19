@@ -2,25 +2,33 @@
  * Reproducible Research Report Export (schemaVersion: "drugnova.run.v2")
  * and localStorage Analysis History persistence (P2.3).
  *
- * Stores completed runs strictly in browser localStorage keyed by
- * runId / diseaseId + timestamp so switching between previously analyzed
- * diseases is instant without re-querying external APIs.
+ * - Safely serializes a sanitized drugnova.run.v2 JSON snapshot (stripping
+ *   circular references and non-serializable values) to filename
+ *   `drugnova-run-v2.json`, returning a fallback download URL + JSON text
+ *   for clipboard copy if a sandboxed iframe restricts programmatic downloads.
+ * - Invokes `window.print()` directly inside user click handlers (no window.open)
+ *   and returns explicit status feedback if print is blocked or unsupported.
+ * - Stores completed runs strictly in browser localStorage keyed by
+ *   runId / diseaseId + timestamp so switching between previously analyzed
+ *   diseases is instant without re-querying external APIs.
  */
 
 import { buildSessionKG } from '../../shared/sessionKgBuilder.ts';
 import type {
+  AgentStageProgress,
   AnalysisReport,
   BiologicalTarget,
   DataSourceAudit,
   DiseaseProfile,
   ExecutiveSummary,
   OntologyResolution,
+  ReactomeEnrichmentSummary,
   RepurposingCandidate,
   SessionKnowledgeGraph,
-  AgentStageProgress,
 } from '../../shared/types.ts';
 
 export const DRUGNOVA_EXPORT_SCHEMA_VERSION = 'drugnova.run.v2' as const;
+export const DRUGNOVA_EXPORT_FILENAME = 'drugnova-run-v2.json' as const;
 
 const HISTORY_INDEX_KEY = 'drugnova.history.index.v1';
 const RUN_KEY_PREFIX = 'drugnova.run.';
@@ -35,6 +43,7 @@ export interface DrugNovaRunExportBundle {
   ontologyResolution: OntologyResolution;
   targetProfiles: BiologicalTarget[];
   candidateAssessments: RepurposingCandidate[];
+  reactomeEnrichment?: ReactomeEnrichmentSummary;
   executiveSummary: ExecutiveSummary;
   sessionKG: SessionKnowledgeGraph;
   provenance: {
@@ -59,6 +68,62 @@ export interface SavedRunSummary {
   directPmidCount: number;
 }
 
+export interface ExportFeedbackState {
+  kind: 'json' | 'pdf';
+  tone: 'success' | 'warning' | 'error';
+  message: string;
+  filename?: string;
+  blobUrl?: string | null;
+  jsonText?: string | null;
+  copied?: boolean;
+}
+
+/**
+ * Safely serializes an object to pretty JSON, stripping circular references,
+ * functions, symbols, and non-finite edge cases without throwing.
+ */
+export function safeSerializeJson(value: unknown): string {
+  const seen = new WeakSet<object>();
+
+  return JSON.stringify(
+    value,
+    (_key, val: unknown) => {
+      if (typeof val === 'function' || typeof val === 'symbol') {
+        return undefined;
+      }
+      if (typeof val === 'bigint') {
+        return val.toString();
+      }
+      if (typeof val === 'number' && !Number.isFinite(val)) {
+        return null;
+      }
+      if (val !== null && typeof val === 'object') {
+        if (seen.has(val)) {
+          return undefined;
+        }
+        seen.add(val);
+      }
+      return val;
+    },
+    2
+  );
+}
+
+/**
+ * Validates that an AnalysisReport has the minimum required structure for export.
+ */
+function isExportableReport(report: AnalysisReport | null | undefined): report is AnalysisReport {
+  return Boolean(
+    report &&
+      typeof report.runId === 'string' &&
+      report.runId.trim().length > 0 &&
+      report.disease &&
+      report.disease.ontologyResolution &&
+      Array.isArray(report.targets) &&
+      Array.isArray(report.candidates)
+  );
+}
+
 /**
  * Builds the complete, reproducible JSON export bundle (schemaVersion: "drugnova.run.v2").
  */
@@ -74,6 +139,9 @@ export function buildRunExportBundle(
     ontologyResolution: report.disease.ontologyResolution,
     targetProfiles: report.targets,
     candidateAssessments: report.candidates,
+    ...(report.reactomeEnrichment
+      ? { reactomeEnrichment: report.reactomeEnrichment }
+      : {}),
     executiveSummary: report.executiveSummary,
     sessionKG: buildSessionKG(report),
     provenance: {
@@ -85,33 +153,169 @@ export function buildRunExportBundle(
 }
 
 /**
- * Triggers a client-side JSON file download of the full reproducible run bundle.
+ * Safely serializes the sanitized drugnova.run.v2 snapshot, triggers a Blob
+ * download named `drugnova-run-v2.json`, and returns a structured feedback
+ * object with blobUrl & jsonText so callers can show a manual download link
+ * and Copy JSON fallback if an embedded preview blocks programmatic clicks.
  */
-export function downloadRunExportJson(report: AnalysisReport): void {
-  const bundle = buildRunExportBundle(report);
-  const json = JSON.stringify(bundle, null, 2);
-  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
+export function downloadRunExportJson(
+  report: AnalysisReport | null | undefined
+): ExportFeedbackState {
+  if (!isExportableReport(report)) {
+    return {
+      kind: 'json',
+      tone: 'error',
+      message:
+        'Cannot export JSON: no completed analysis report is currently loaded.',
+    };
+  }
 
-  const slug = report.disease.resolvedName
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40);
-  const diseaseId = report.disease.ontologyResolution.primaryId.replace(
-    /[^A-Za-z0-9_-]+/g,
-    '_'
-  );
-  const shortRun = report.runId.slice(0, 8);
-  const filename = `drugnova-${slug || 'report'}-${diseaseId}-${shortRun}.json`;
+  let jsonText: string;
+  try {
+    const bundle = buildRunExportBundle(report);
+    jsonText = safeSerializeJson(bundle);
+    if (!jsonText || jsonText.length < 2) {
+      throw new Error('Serialized export payload was empty.');
+    }
+  } catch (err) {
+    return {
+      kind: 'json',
+      tone: 'error',
+      message: `Failed to serialize drugnova.run.v2 snapshot: ${
+        err instanceof Error ? err.message : 'unexpected serialization error'
+      }.`,
+    };
+  }
 
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  let blobUrl: string | null = null;
+  try {
+    const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+    blobUrl = URL.createObjectURL(blob);
+
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = DRUGNOVA_EXPORT_FILENAME;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+
+    const sizeKb = Math.max(1, Math.round(blob.size / 1024));
+    return {
+      kind: 'json',
+      tone: 'success',
+      filename: DRUGNOVA_EXPORT_FILENAME,
+      blobUrl,
+      jsonText,
+      message: `Exported ${DRUGNOVA_EXPORT_FILENAME} (${sizeKb} KB, schema drugnova.run.v2). If your browser preview blocked automatic download, use the direct link or Copy JSON.`,
+    };
+  } catch {
+    return {
+      kind: 'json',
+      tone: 'warning',
+      filename: DRUGNOVA_EXPORT_FILENAME,
+      blobUrl,
+      jsonText,
+      message: `Automatic download of ${DRUGNOVA_EXPORT_FILENAME} was blocked in this preview. Use Copy JSON or the direct download link.`,
+    };
+  }
+}
+
+/**
+ * Copies text to clipboard using the modern Clipboard API with a textarea
+ * fallback for sandboxed iframes.
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback
+  }
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const copied = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return copied;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Triggers browser Print / Save PDF directly inside the user click handler
+ * (avoiding window.open per iframe constraints) and surfaces clear status
+ * feedback if printing is unsupported or suppressed in an embedded preview.
+ */
+export function triggerPrintReport(
+  report: AnalysisReport | null | undefined
+): ExportFeedbackState {
+  if (!isExportableReport(report)) {
+    return {
+      kind: 'pdf',
+      tone: 'error',
+      message:
+        'Cannot print report: run an analysis or load a saved run first.',
+    };
+  }
+
+  if (typeof window === 'undefined' || typeof window.print !== 'function') {
+    return {
+      kind: 'pdf',
+      tone: 'warning',
+      message:
+        'Browser print is unavailable in this environment. Use Export JSON to save the full drugnova.run.v2 report.',
+    };
+  }
+
+  let beforePrintFired = false;
+  const onBeforePrint = () => {
+    beforePrintFired = true;
+  };
+
+  try {
+    window.addEventListener('beforeprint', onBeforePrint, { once: true });
+    window.print();
+    window.removeEventListener('beforeprint', onBeforePrint);
+
+    if (beforePrintFired) {
+      return {
+        kind: 'pdf',
+        tone: 'success',
+        message:
+          'Print dialog opened — select "Save as PDF" in your browser destination menu.',
+      };
+    }
+
+    return {
+      kind: 'pdf',
+      tone: 'warning',
+      message:
+        'Print command sent. If this embedded preview blocked the print dialog, press Ctrl/Cmd+P directly or use Export JSON.',
+    };
+  } catch {
+    window.removeEventListener('beforeprint', onBeforePrint);
+    return {
+      kind: 'pdf',
+      tone: 'warning',
+      message:
+        'Browser print dialog was blocked in this preview frame. Press Ctrl/Cmd+P or use Export JSON instead.',
+    };
+  }
 }
 
 /**
@@ -176,11 +380,11 @@ export function saveRunToHistory(report: AnalysisReport): SavedRunSummary[] {
     directPmidCount: totalDirectPmids,
   };
 
-  let existing = loadRunHistoryIndex().filter(
+  const existing = loadRunHistoryIndex().filter(
     (item) => item.runId !== report.runId && item.storageKey !== storageKey
   );
 
-  const payload = JSON.stringify(report);
+  const payload = safeSerializeJson(report);
 
   // Attempt write; evict oldest entries gracefully if storage quota is tight
   const tryPersist = (): boolean => {

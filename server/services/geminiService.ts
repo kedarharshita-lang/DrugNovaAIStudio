@@ -15,6 +15,7 @@ import {
   validateAndSanitizeSynthesis,
   type RawEvidenceLinkedSynthesis,
 } from './citationValidationService.ts';
+import { RequestAbortedError, throwIfAborted } from './httpClient.ts';
 import type {
   BiologicalTarget,
   DiseaseProfile,
@@ -74,7 +75,7 @@ const SYNTHESIS_SCHEMA = {
             type: 'array',
             items: { type: 'string' },
             description:
-              'Exact retrieved IDs supporting this claim (e.g., ENSG..., CHEMBL..., PMID:..., MONDO:..., EFO:...).',
+              'Exact retrieved IDs supporting this claim (e.g., ENSG..., CHEMBL..., PMID:..., NCT..., MONDO:..., EFO:...).',
           },
         },
         required: ['claim', 'citations'],
@@ -197,9 +198,9 @@ const SYNTHESIS_SCHEMA = {
 const SYSTEM_INSTRUCTION = `You are a cautious translational pharmacology analyst assisting DrugNova, an evidence-grounded drug repurposing research platform.
 
 STRICT SCIENTIFIC INTEGRITY & CITATION RULES:
-1. Interpret ONLY the retrieved Open Targets, ChEMBL, and PubMed evidence provided in the prompt JSON.
-2. NEVER invent genes, pathways, mechanisms of action, binding assays, clinical trial outcomes, PubMed IDs, ChEMBL IDs, Ensembl IDs, ontology IDs, or numerical evidence scores.
-3. CITATION GROUNDING RULE: Every item in summaryClaims, contradictoryEvidence, missingEvidence, and researchRecommendations MUST populate citations[] ONLY with exact IDs copied verbatim from the input JSON using canonical prefixes: ENSG..., CHEMBL..., PMID:..., MONDO:..., or EFO:.... Never emit an ID not present in the input payload.
+1. Interpret ONLY the retrieved Open Targets, ChEMBL, PubMed, and ClinicalTrials.gov v2 evidence provided in the prompt JSON.
+2. NEVER invent genes, pathways, mechanisms of action, binding assays, clinical trial outcomes, PubMed IDs, NCT IDs, ChEMBL IDs, Ensembl IDs, ontology IDs, or numerical evidence scores.
+3. CITATION GROUNDING RULE: Every item in summaryClaims, contradictoryEvidence, missingEvidence, and researchRecommendations MUST populate citations[] ONLY with exact IDs copied verbatim from the input JSON using canonical prefixes: ENSG..., CHEMBL..., PMID:..., NCT..., MONDO:..., or EFO:.... Never emit an ID not present in the input payload.
 4. Explicitly distinguish three separate layers of evidence:
    (a) Established drug-target mechanism provenance (from ChEMBL, respecting each edge's interactionLabel),
    (b) Biological target-disease association (from Open Targets and its 6-dimension evidenceProfile),
@@ -216,7 +217,9 @@ export async function synthesizeRepurposingEvidence(params: {
   disease: DiseaseProfile;
   targets: BiologicalTarget[];
   candidates: RepurposingCandidate[];
+  signal?: AbortSignal;
 }): Promise<GeminiSynthesisOutput> {
+  throwIfAborted(params.signal);
   const ai = getGeminiClient();
   if (!ai) {
     throw new Error(
@@ -305,6 +308,21 @@ export async function synthesizeRepurposingEvidence(params: {
           title: r.title,
         })),
       },
+      clinicalTrials: c.clinicalTrials
+        ? {
+            status: c.clinicalTrials.status,
+            activeCount: c.clinicalTrials.activeCount,
+            completedCount: c.clinicalTrials.completedCount,
+            terminatedOrWithdrawnCount: c.clinicalTrials.terminatedOrWithdrawnCount,
+            highestPhase: c.clinicalTrials.highestPhase,
+            studies: c.clinicalTrials.studies.map((s) => ({
+              nctId: s.nctId,
+              overallStatus: s.overallStatus,
+              phases: s.phases,
+              startDate: s.startDate,
+            })),
+          }
+        : null,
       ruleBasedAssessment: {
         category: c.assessment.category,
         repurposingStatus: c.assessment.repurposingStatus,
@@ -326,7 +344,7 @@ export async function synthesizeRepurposingEvidence(params: {
     targetCount: params.targets.length,
   });
 
-  const interaction = await ai.interactions.create({
+  const interactionPromise = ai.interactions.create({
     model: config.gemini.model,
     input: prompt,
     system_instruction: SYSTEM_INSTRUCTION,
@@ -340,6 +358,29 @@ export async function synthesizeRepurposingEvidence(params: {
     },
     store: false,
   });
+
+  const interaction = await (params.signal
+    ? new Promise<Awaited<typeof interactionPromise>>((resolve, reject) => {
+        const onAbort = () => reject(new RequestAbortedError());
+        if (params.signal!.aborted) {
+          onAbort();
+          return;
+        }
+        params.signal!.addEventListener('abort', onAbort, { once: true });
+        interactionPromise.then(
+          (res) => {
+            params.signal!.removeEventListener('abort', onAbort);
+            resolve(res);
+          },
+          (err) => {
+            params.signal!.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        );
+      })
+    : interactionPromise);
+
+  throwIfAborted(params.signal);
 
   const rawText = interaction.output_text?.trim();
   if (!rawText) {

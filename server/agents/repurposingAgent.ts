@@ -12,11 +12,13 @@ import {
   fetchDrugCandidatesForTargets,
   type ChemblCandidateRecord,
 } from '../services/chemblService.ts';
+import { throwIfAborted } from '../services/httpClient.ts';
 import type { BiologicalTarget, DataSourceAudit } from '../../shared/types.ts';
 
 export interface RepurposingAgentInput {
   targets: BiologicalTarget[];
   maxCandidates: number;
+  signal?: AbortSignal;
 }
 
 export interface RepurposingAgentOutput {
@@ -31,6 +33,7 @@ export interface RepurposingAgentOutput {
 export async function runRepurposingAgent(
   input: RepurposingAgentInput
 ): Promise<RepurposingAgentOutput> {
+  throwIfAborted(input.signal);
   const started = Date.now();
   logger.info('repurposingAgent', 'Querying ChEMBL for target-linked drugs', {
     targetCount: input.targets.length,
@@ -55,7 +58,12 @@ export async function runRepurposingAgent(
     };
   }
 
-  const result = await fetchDrugCandidatesForTargets(input.targets, input.maxCandidates);
+  const result = await fetchDrugCandidatesForTargets(
+    input.targets,
+    input.maxCandidates,
+    input.signal
+  );
+  throwIfAborted(input.signal);
   const durationMs = Date.now() - started;
 
   const audit: DataSourceAudit = {

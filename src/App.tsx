@@ -12,16 +12,18 @@
  *   - Provenance: Ontology resolution + external API audit trail
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   ArrowRight,
   Loader2,
   Play,
+  Square,
 } from 'lucide-react';
 import type {
   AgentStageProgress,
+  AlphaFoldStructureMetadata,
   AnalysisReport,
   CandidatePriorityTier,
 } from '../shared/types.ts';
@@ -32,16 +34,20 @@ import {
 } from './services/apiClient.ts';
 import {
   clearRunHistory,
+  copyTextToClipboard,
   deleteRunFromHistory,
   downloadRunExportJson,
   loadRunHistoryIndex,
   loadSavedReport,
   saveRunToHistory,
+  triggerPrintReport,
+  type ExportFeedbackState,
   type SavedRunSummary,
 } from './services/reportPersistence.ts';
 import { DiseaseSearchPanel } from './components/DiseaseSearchPanel.tsx';
 import { EvidenceNetworkView } from './components/EvidenceNetworkView.tsx';
 import { ExecutiveSummaryPanel } from './components/ExecutiveSummaryPanel.tsx';
+import { ExportFeedbackBanner } from './components/ExportFeedbackBanner.tsx';
 import { Header, type AppViewId } from './components/Header.tsx';
 import {
   CandidatesScreenView,
@@ -109,6 +115,7 @@ function EmptyViewState({
   diseaseName,
   isRunning,
   onRunAnalysis,
+  onStopAnalysis,
   onGoWorkspace,
 }: {
   viewTitle: string;
@@ -116,6 +123,7 @@ function EmptyViewState({
   diseaseName: string;
   isRunning: boolean;
   onRunAnalysis: () => void;
+  onStopAnalysis: () => void;
   onGoWorkspace: () => void;
 }) {
   if (isRunning) {
@@ -134,6 +142,14 @@ function EmptyViewState({
             sequential 4-stage pipeline completes.
           </p>
         </div>
+        <button
+          type="button"
+          onClick={onStopAnalysis}
+          className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 transition-colors cursor-pointer"
+        >
+          <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+          <span>Stop Analysis</span>
+        </button>
       </div>
     );
   }
@@ -181,8 +197,11 @@ export default function App() {
 
   const [stages, setStages] = useState<AgentStageProgress[]>(INITIAL_STAGES);
   const [isRunning, setIsRunning] = useState(false);
+  const [runCancelled, setRunCancelled] = useState(false);
   const [report, setReport] = useState<AnalysisReport | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [exportFeedback, setExportFeedback] =
+    useState<ExportFeedbackState | null>(null);
 
   const [activeView, setActiveView] = useState<AppViewId>('workspace');
   const [highlightedTargetEnsg, setHighlightedTargetEnsg] = useState<
@@ -195,6 +214,15 @@ export default function App() {
   );
 
   const abortControllerRef = useRef<AbortController | null>(null);
+  const activeRunSeqRef = useRef<number>(0);
+  const exportBlobUrlRef = useRef<string | null>(null);
+
+  const revokeExportBlobUrl = useCallback(() => {
+    if (exportBlobUrlRef.current) {
+      URL.revokeObjectURL(exportBlobUrlRef.current);
+      exportBlobUrlRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     fetchDiseasePresets()
@@ -204,9 +232,11 @@ export default function App() {
       });
 
     return () => {
+      activeRunSeqRef.current += 1;
       abortControllerRef.current?.abort();
+      revokeExportBlobUrl();
     };
-  }, []);
+  }, [revokeExportBlobUrl]);
 
   // Scroll to highlighted target card when jumping to Targets & Pathways
   useEffect(() => {
@@ -262,8 +292,13 @@ export default function App() {
   };
 
   const handleResetDefault = () => {
+    activeRunSeqRef.current += 1;
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    revokeExportBlobUrl();
+    setExportFeedback(null);
     setIsRunning(false);
+    setRunCancelled(false);
     setDiseaseName(DEFAULT_DISEASE.diseaseName);
     setPrimaryId(DEFAULT_DISEASE.primaryId);
     setEfoId(DEFAULT_DISEASE.efoId);
@@ -278,6 +313,29 @@ export default function App() {
     setActiveView('workspace');
   };
 
+  const handleStopAnalysis = () => {
+    // Advance monotonic run sequence so any late SSE frames or promises are strictly ignored
+    activeRunSeqRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+
+    setIsRunning(false);
+    setRunCancelled(true);
+    setErrorMessage(null);
+    setStages((prev) =>
+      prev.map((stage) =>
+        stage.status === 'running'
+          ? {
+              ...stage,
+              status: 'warning',
+              completedAt: new Date().toISOString(),
+              summary: 'Cancelled by user before stage completed.',
+            }
+          : stage
+      )
+    );
+  };
+
   const handleRunAnalysis = async () => {
     const trimmedName = diseaseName.trim();
     if (trimmedName.length < 2) {
@@ -286,11 +344,16 @@ export default function App() {
       return;
     }
 
+    const thisRunSeq = activeRunSeqRef.current + 1;
+    activeRunSeqRef.current = thisRunSeq;
     abortControllerRef.current?.abort();
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
+    revokeExportBlobUrl();
+    setExportFeedback(null);
     setIsRunning(true);
+    setRunCancelled(false);
     setErrorMessage(null);
     setReport(null);
     setHighlightedTargetEnsg(null);
@@ -308,6 +371,12 @@ export default function App() {
           maxCandidates,
         },
         (event) => {
+          if (
+            thisRunSeq !== activeRunSeqRef.current ||
+            controller.signal.aborted
+          ) {
+            return;
+          }
           if (event.type === 'stage') {
             setStages((prev) =>
               prev.map((item) =>
@@ -319,11 +388,23 @@ export default function App() {
         controller.signal
       );
 
+      if (
+        thisRunSeq !== activeRunSeqRef.current ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
+
       setReport(completedReport);
       setStages(completedReport.stages);
+      setRunCancelled(false);
       setRunHistory(saveRunToHistory(completedReport));
     } catch (err) {
-      if ((err as Error).name === 'AbortError') {
+      if (
+        thisRunSeq !== activeRunSeqRef.current ||
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
         return;
       }
       setErrorMessage(
@@ -332,7 +413,10 @@ export default function App() {
           : 'An unexpected error occurred while running the multi-agent workflow.'
       );
     } finally {
-      setIsRunning(false);
+      if (thisRunSeq === activeRunSeqRef.current) {
+        abortControllerRef.current = null;
+        setIsRunning(false);
+      }
     }
   };
 
@@ -342,8 +426,13 @@ export default function App() {
       setRunHistory(deleteRunFromHistory(summary.storageKey));
       return;
     }
+    activeRunSeqRef.current += 1;
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    revokeExportBlobUrl();
+    setExportFeedback(null);
     setIsRunning(false);
+    setRunCancelled(false);
     setErrorMessage(null);
     setDiseaseName(saved.disease.requestedName || saved.disease.resolvedName);
     setPrimaryId(saved.disease.ontologyResolution.primaryId);
@@ -364,13 +453,85 @@ export default function App() {
   };
 
   const handleExportJson = () => {
-    if (!report) return;
-    downloadRunExportJson(report);
+    revokeExportBlobUrl();
+    const result = downloadRunExportJson(report);
+    if (result.blobUrl) {
+      exportBlobUrlRef.current = result.blobUrl;
+    }
+    setExportFeedback(result);
+  };
+
+  const handleCopyExportJson = async () => {
+    if (!exportFeedback?.jsonText) return;
+    const copied = await copyTextToClipboard(exportFeedback.jsonText);
+    setExportFeedback((prev) =>
+      prev
+        ? {
+            ...prev,
+            copied,
+            tone: copied ? 'success' : 'warning',
+            message: copied
+              ? `Copied ${prev.filename ?? 'drugnova-run-v2.json'} JSON snapshot to clipboard.`
+              : 'Clipboard copy was blocked by the browser. Use the direct Download button instead.',
+          }
+        : prev
+    );
+  };
+
+  const handleDismissExportFeedback = () => {
+    revokeExportBlobUrl();
+    setExportFeedback(null);
   };
 
   const handlePrintPdf = () => {
-    window.print();
+    // Invoke window.print() directly inside click handler (no window.open)
+    const result = triggerPrintReport(report);
+    revokeExportBlobUrl();
+    setExportFeedback(result);
   };
+
+  // Track inspected UniProt accessions so Provenance reflects live on-demand AlphaFold DB v6 calls
+  const inspectedAlphaFoldRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    inspectedAlphaFoldRef.current = new Set();
+  }, [report?.runId]);
+
+  const handleAlphaFoldAudit = useCallback(
+    (meta: AlphaFoldStructureMetadata, durationMs: number) => {
+      inspectedAlphaFoldRef.current.add(meta.uniprotAccession);
+      const count = inspectedAlphaFoldRef.current.size;
+
+      setReport((prev) => {
+        if (!prev) return prev;
+        const nextAudits = prev.audits.map((audit) => {
+          if (audit.source !== 'AlphaFold DB v6') return audit;
+          const nextStatus: 'ok' | 'partial' | 'skipped' | 'unavailable' =
+            meta.available
+              ? 'ok'
+              : audit.status === 'ok'
+                ? 'partial'
+                : 'unavailable';
+          return {
+            ...audit,
+            status: nextStatus,
+            recordsRetrieved: meta.available
+              ? Math.max(audit.recordsRetrieved, count)
+              : audit.recordsRetrieved,
+            durationMs: Math.max(audit.durationMs, durationMs),
+            note: meta.available
+              ? `On-demand lookup retrieved AlphaFold DB v6 metadata for ${Array.from(
+                  inspectedAlphaFoldRef.current
+                ).join(', ')} (${meta.entryId ?? meta.uniprotAccession}).`
+              : `On-demand lookup for ${meta.uniprotAccession} returned unavailable (${
+                  meta.unavailableReason || 'not found / timeout'
+                }).`,
+          };
+        });
+        return { ...prev, audits: nextAudits };
+      });
+    },
+    []
+  );
 
   const workspaceJumpMetrics = useMemo(() => {
     if (!report) return null;
@@ -420,10 +581,25 @@ export default function App() {
             : undefined
         }
         onRunAnalysis={handleRunAnalysis}
+        onStopAnalysis={handleStopAnalysis}
         onSelectView={navigateToView}
         onExportJson={handleExportJson}
         onPrintPdf={handlePrintPdf}
       />
+
+      {/* Global Export JSON / Print PDF feedback banner (shown across all non-Provenance screens; Provenance shows inline) */}
+      {exportFeedback && activeView !== 'provenance' && (
+        <div className="border-b border-slate-200 bg-white/95 print-hidden">
+          <div className="mx-auto max-w-[1360px] px-6 py-2.5">
+            <ExportFeedbackBanner
+              feedback={exportFeedback}
+              onCopyJson={handleCopyExportJson}
+              onDismiss={handleDismissExportFeedback}
+              compact
+            />
+          </div>
+        </div>
+      )}
 
       <main className="flex-1">
         {/* Shared Active Disease Context Strip on focused non-Workspace screens */}
@@ -483,6 +659,7 @@ export default function App() {
               onChangeMaxTargets={setMaxTargets}
               onChangeMaxCandidates={setMaxCandidates}
               onRunAnalysis={handleRunAnalysis}
+              onStopAnalysis={handleStopAnalysis}
               onResetDefault={handleResetDefault}
             />
 
@@ -537,8 +714,48 @@ export default function App() {
               <WorkflowProgress
                 stages={stages}
                 isRunning={isRunning}
+                isCancelled={runCancelled}
                 onInspectWorkflow={() => navigateToView('workflow')}
               />
+
+              {/* Clean Cancelled Notice (preserves saved localStorage history) */}
+              {runCancelled && !isRunning && !report && (
+                <div
+                  role="status"
+                  className="flex flex-col gap-3 rounded-xl border border-amber-200 bg-amber-50/80 p-4 text-xs text-amber-950 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle
+                      className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                      aria-hidden="true"
+                    />
+                    <div className="space-y-0.5">
+                      <p className="font-semibold text-amber-900">
+                        Analysis cancelled
+                      </p>
+                      <p className="leading-relaxed text-amber-900/90">
+                        In-flight pipeline requests were stopped cleanly.
+                        {runHistory.length > 0
+                          ? ` Your ${runHistory.length} saved run${
+                              runHistory.length === 1 ? '' : 's'
+                            } in Analysis History remain intact.`
+                          : ' You can start a new analysis at any time.'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRunAnalysis}
+                    className="inline-flex items-center gap-1.5 self-start sm:self-center rounded-lg bg-[#082F49] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0E7490] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Play
+                      className="h-3 w-3 fill-current text-amber-400"
+                      aria-hidden="true"
+                    />
+                    <span>Run Again</span>
+                  </button>
+                </div>
+              )}
 
               {/* Error state */}
               {errorMessage && (
@@ -834,9 +1051,44 @@ export default function App() {
               </div>
             )}
 
+            {runCancelled && !isRunning && !report && (
+              <div
+                role="status"
+                className="flex flex-col gap-3 rounded-xl border border-amber-200 bg-amber-50/80 p-4 text-xs text-amber-950 sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-amber-900">
+                      Analysis cancelled
+                    </p>
+                    <p className="leading-relaxed text-amber-900/90">
+                      In-flight requests were aborted cleanly and saved Analysis
+                      History remains intact.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRunAnalysis}
+                  className="inline-flex items-center gap-1.5 self-start sm:self-center rounded-lg bg-[#082F49] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0E7490] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Play
+                    className="h-3 w-3 fill-current text-amber-400"
+                    aria-hidden="true"
+                  />
+                  <span>Run Again</span>
+                </button>
+              </div>
+            )}
+
             <WorkflowProgress
               stages={stages}
               isRunning={isRunning}
+              isCancelled={runCancelled}
               showDetails
             />
 
@@ -901,6 +1153,7 @@ export default function App() {
                 diseaseName={diseaseName}
                 isRunning={isRunning}
                 onRunAnalysis={handleRunAnalysis}
+                onStopAnalysis={handleStopAnalysis}
                 onGoWorkspace={() => navigateToView('workspace')}
               />
             )}
@@ -914,8 +1167,10 @@ export default function App() {
               <TargetLandscapeSection
                 disease={report.disease}
                 targets={report.targets}
+                reactomeEnrichment={report.reactomeEnrichment}
                 highlightedTargetEnsg={highlightedTargetEnsg}
                 onClearHighlight={() => setHighlightedTargetEnsg(null)}
+                onAlphaFoldAudit={handleAlphaFoldAudit}
               />
             ) : (
               <EmptyViewState
@@ -924,6 +1179,7 @@ export default function App() {
                 diseaseName={diseaseName}
                 isRunning={isRunning}
                 onRunAnalysis={handleRunAnalysis}
+                onStopAnalysis={handleStopAnalysis}
                 onGoWorkspace={() => navigateToView('workspace')}
               />
             )}
@@ -938,6 +1194,7 @@ export default function App() {
                 report={report}
                 onInspectTarget={handleInspectTargetProfile}
                 onInspectCandidate={handleInspectCandidates}
+                onAlphaFoldAudit={handleAlphaFoldAudit}
               />
             ) : (
               <EmptyViewState
@@ -946,6 +1203,7 @@ export default function App() {
                 diseaseName={diseaseName}
                 isRunning={isRunning}
                 onRunAnalysis={handleRunAnalysis}
+                onStopAnalysis={handleStopAnalysis}
                 onGoWorkspace={() => navigateToView('workspace')}
               />
             )}
@@ -959,8 +1217,11 @@ export default function App() {
               <ProvenanceScreenView
                 report={report}
                 history={runHistory}
+                exportFeedback={exportFeedback}
                 onExportJson={handleExportJson}
                 onPrintPdf={handlePrintPdf}
+                onCopyExportJson={handleCopyExportJson}
+                onDismissExportFeedback={handleDismissExportFeedback}
                 onSelectHistoryRun={handleSelectHistoryRun}
                 onDeleteHistoryRun={handleDeleteHistoryRun}
                 onClearHistory={handleClearHistory}
@@ -972,6 +1233,7 @@ export default function App() {
                 diseaseName={diseaseName}
                 isRunning={isRunning}
                 onRunAnalysis={handleRunAnalysis}
+                onStopAnalysis={handleStopAnalysis}
                 onGoWorkspace={() => navigateToView('workspace')}
               />
             )}
@@ -987,6 +1249,7 @@ export default function App() {
           </p>
           <p className="text-slate-400">
             Data sources: Open Targets Platform · EMBL-EBI ChEMBL · NCBI PubMed
+            · ClinicalTrials.gov v2 · AlphaFold DB v6 · Reactome
           </p>
         </div>
       </footer>

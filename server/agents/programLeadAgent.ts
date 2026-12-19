@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import { config } from '../config.ts';
 import { logger } from '../logger.ts';
 import { synthesizeRepurposingEvidence } from '../services/geminiService.ts';
+import { isAbortError, throwIfAborted } from '../services/httpClient.ts';
 import { runBiologyAgent } from './biologyAgent.ts';
 import { runEvidenceCriticAgent } from './evidenceCriticAgent.ts';
 import { runRepurposingAgent } from './repurposingAgent.ts';
@@ -68,8 +69,11 @@ export async function runMultiAgentWorkflow(
   callbacks?: {
     onStage?: ProgressCallback;
     onLog?: LogCallback;
+    signal?: AbortSignal;
   }
 ): Promise<AnalysisReport> {
+  const signal = callbacks?.signal;
+  throwIfAborted(signal);
   const runId = crypto.randomUUID();
   const stages = createInitialStages();
   const audits: DataSourceAudit[] = [];
@@ -128,6 +132,7 @@ export async function runMultiAgentWorkflow(
   // =========================================================================
   // Stage 2: Biology Agent — Open Targets
   // =========================================================================
+  throwIfAborted(signal);
   const bioStart = Date.now();
   updateStage('biology', {
     status: 'running',
@@ -143,8 +148,10 @@ export async function runMultiAgentWorkflow(
       efoId: request.efoId,
       mondoId: request.mondoId,
       maxTargets,
+      signal,
     });
-    audits.push(bioResult.audit);
+    throwIfAborted(signal);
+    audits.push(bioResult.audit, bioResult.reactomeAudit);
     warnings.push(...bioResult.warnings);
 
     updateStage('biology', {
@@ -161,6 +168,9 @@ export async function runMultiAgentWorkflow(
       detail: bioResult.targets.slice(0, 6).map((t) => t.approvedSymbol).join(', '),
     });
   } catch (err) {
+    if (isAbortError(err) || signal?.aborted) {
+      throw err;
+    }
     const message = err instanceof Error ? err.message : String(err);
     updateStage('biology', {
       status: 'error',
@@ -174,6 +184,7 @@ export async function runMultiAgentWorkflow(
   // =========================================================================
   // Stage 3: Repurposing Agent — ChEMBL
   // =========================================================================
+  throwIfAborted(signal);
   const repStart = Date.now();
   updateStage('repurposing', {
     status: 'running',
@@ -184,7 +195,9 @@ export async function runMultiAgentWorkflow(
   const repResult = await runRepurposingAgent({
     targets: bioResult.targets,
     maxCandidates,
+    signal,
   });
+  throwIfAborted(signal);
   audits.push(repResult.audit);
   warnings.push(...repResult.warnings);
 
@@ -202,6 +215,7 @@ export async function runMultiAgentWorkflow(
   // =========================================================================
   // Stage 4: Evidence Critic Agent — PubMed + Rule-Based Audit
   // =========================================================================
+  throwIfAborted(signal);
   const criticStart = Date.now();
   updateStage('evidence_critic', {
     status: 'running',
@@ -213,8 +227,10 @@ export async function runMultiAgentWorkflow(
     disease: bioResult.disease,
     targets: bioResult.targets,
     chemblCandidates: repResult.candidates,
+    signal,
   });
-  audits.push(criticResult.audit);
+  throwIfAborted(signal);
+  audits.push(criticResult.audit, criticResult.clinicalTrialsAudit);
   warnings.push(...criticResult.warnings);
 
   const totalPmids = criticResult.candidates.reduce(
@@ -283,12 +299,15 @@ export async function runMultiAgentWorkflow(
   };
 
   if (candidates.length > 0) {
+    throwIfAborted(signal);
     try {
       const geminiOut = await synthesizeRepurposingEvidence({
         disease: bioResult.disease,
         targets: bioResult.targets,
         candidates,
+        signal,
       });
+      throwIfAborted(signal);
 
       for (const candidate of candidates) {
         const interp = geminiOut.candidateInterpretations[candidate.moleculeChemblId];
@@ -321,6 +340,9 @@ export async function runMultiAgentWorkflow(
         note: `Generated 4-section evidence-linked synthesis and candidate interpretations. Citation guard verified ${validation.verifiedCitationCount}/${validation.totalCitationsChecked} cited IDs (${validation.strippedUngroundedCitations.length} ungrounded stripped).`,
       });
     } catch (err) {
+      if (isAbortError(err) || signal?.aborted) {
+        throw err;
+      }
       const errMessage = err instanceof Error ? err.message : String(err);
       logger.warn('programLeadAgent', 'Gemini synthesis unavailable; returning retrieved evidence only', {
         error: errMessage,
@@ -356,6 +378,22 @@ export async function runMultiAgentWorkflow(
     });
   }
 
+  // Record on-demand AlphaFold DB v6 entry in provenance audit trail
+  const uniprotMappedCount = bioResult.targets.filter((t) => Boolean(t.uniprotId)).length;
+  audits.push({
+    source: 'AlphaFold DB v6',
+    status: 'skipped',
+    endpoint: `${config.apis.alphafoldBaseUrl}/{uniprotId}`,
+    recordsRetrieved: 0,
+    durationMs: 0,
+    note:
+      uniprotMappedCount > 0
+        ? `On-demand structure metadata ready for ${uniprotMappedCount} UniProt-mapped target${
+            uniprotMappedCount === 1 ? '' : 's'
+          } (fetched and cached when inspecting a target in Targets & Pathways or Network).`
+        : 'Skipped during batch pipeline; no UniProt-mapped targets available for on-demand lookup.',
+  });
+
   updateStage('program_lead', {
     status: executiveSummary.geminiStatus === 'completed' ? 'completed' : 'warning',
     completedAt: new Date().toISOString(),
@@ -372,6 +410,7 @@ export async function runMultiAgentWorkflow(
     disease: bioResult.disease,
     targets: bioResult.targets,
     candidates,
+    reactomeEnrichment: bioResult.reactomeEnrichment,
     executiveSummary,
     stages,
     audits,

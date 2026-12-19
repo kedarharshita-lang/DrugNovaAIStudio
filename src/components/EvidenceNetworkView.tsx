@@ -30,6 +30,7 @@ import {
 } from '../../shared/evidenceLabels.ts';
 import { buildSessionKG } from '../../shared/sessionKgBuilder.ts';
 import type {
+  AlphaFoldStructureMetadata,
   AnalysisReport,
   BiologicalTarget,
   CandidatePriorityTier,
@@ -40,11 +41,13 @@ import type {
   SessionKGPredicate,
   TargetEvidenceDimension,
 } from '../../shared/types.ts';
+import { AlphaFoldCard } from './AlphaFoldCard.tsx';
 
 interface EvidenceNetworkViewProps {
   report: AnalysisReport;
   onInspectTarget: (ensemblId: string) => void;
   onInspectCandidate: (tier?: CandidatePriorityTier) => void;
+  onAlphaFoldAudit?: (meta: AlphaFoldStructureMetadata, durationMs: number) => void;
 }
 
 type TierFilter = 'all' | CandidatePriorityTier;
@@ -54,6 +57,7 @@ const PREDICATE_ORDER: SessionKGPredicate[] = [
   'PARTICIPATES_IN',
   'TARGETS_WITH_MOA',
   'INDICATED_FOR',
+  'IN_TRIAL_FOR',
   'SUPPORTED_BY',
   'HAS_SAFETY_FLAG',
 ];
@@ -63,6 +67,7 @@ const PREDICATE_SHORT_LABELS: Record<SessionKGPredicate, string> = {
   PARTICIPATES_IN: 'PARTICIPATES_IN',
   TARGETS_WITH_MOA: 'TARGETS_WITH_MOA',
   INDICATED_FOR: 'INDICATED_FOR',
+  IN_TRIAL_FOR: 'IN_TRIAL_FOR',
   SUPPORTED_BY: 'SUPPORTED_BY',
   HAS_SAFETY_FLAG: 'HAS_SAFETY_FLAG',
 };
@@ -135,7 +140,11 @@ function isDashedEdge(
   predicate: SessionKGPredicate,
   sourceType?: DrugTargetEdgeSourceType
 ): boolean {
-  if (predicate === 'INDICATED_FOR' || predicate === 'SUPPORTED_BY') {
+  if (
+    predicate === 'INDICATED_FOR' ||
+    predicate === 'IN_TRIAL_FOR' ||
+    predicate === 'SUPPORTED_BY'
+  ) {
     return true;
   }
   if (
@@ -163,6 +172,7 @@ export function EvidenceNetworkView({
   report,
   onInspectTarget,
   onInspectCandidate,
+  onAlphaFoldAudit,
 }: EvidenceNetworkViewProps) {
   // Deterministic in-memory Session Knowledge Graph (zero external DBs)
   const kg = useMemo(() => buildSessionKG(report), [report]);
@@ -302,7 +312,7 @@ export function EvidenceNetworkView({
           visibleTargetIdSet.has(edge.target)
         );
       }
-      if (edge.predicate === 'INDICATED_FOR') {
+      if (edge.predicate === 'INDICATED_FOR' || edge.predicate === 'IN_TRIAL_FOR') {
         return (
           visibleDrugIdSet.has(edge.source) && edge.target === diseaseNodeId
         );
@@ -544,6 +554,11 @@ export function EvidenceNetworkView({
 
   const selectedPathwayEdges = useMemo(
     () => selectedNodeEdges.filter((e) => e.predicate === 'PARTICIPATES_IN'),
+    [selectedNodeEdges]
+  );
+
+  const selectedTrialEdges = useMemo(
+    () => selectedNodeEdges.filter((e) => e.predicate === 'IN_TRIAL_FOR'),
     [selectedNodeEdges]
   );
 
@@ -792,11 +807,23 @@ export function EvidenceNetworkView({
                 </g>
               )}
 
-              {/* Edge Layer 3: Drug --[INDICATED_FOR]--> Disease (dashed arc below graph for clinical precedence) */}
+              {/* Edge Layer 3: Drug --[INDICATED_FOR / IN_TRIAL_FOR]--> Disease (dashed arc below graph) */}
               <g>
-                {visibleGraphEdges
-                  .filter((e) => e.predicate === 'INDICATED_FOR')
-                  .map((edge, idx) => {
+                {(() => {
+                  const drugArcs = new Map<string, SessionKGEdge>();
+                  for (const edge of visibleGraphEdges) {
+                    if (
+                      edge.predicate !== 'INDICATED_FOR' &&
+                      edge.predicate !== 'IN_TRIAL_FOR'
+                    ) {
+                      continue;
+                    }
+                    const key = `${edge.source}::${edge.predicate}`;
+                    if (!drugArcs.has(key)) {
+                      drugArcs.set(key, edge);
+                    }
+                  }
+                  return Array.from(drugArcs.values()).map((edge, idx) => {
                     const s = nodeRects.get(edge.source);
                     const t = nodeRects.get(edge.target);
                     if (!s || !t) return null;
@@ -805,18 +832,21 @@ export function EvidenceNetworkView({
                       edge.target
                     );
                     const arcY = svgHeight - 14 - (idx % 3) * 8;
+                    const strokeColor =
+                      edge.predicate === 'IN_TRIAL_FOR' ? '#10B981' : '#0E7490';
                     return (
                       <path
                         key={edge.id}
                         d={`M ${s.cx} ${s.y + s.height} Q ${(s.cx + t.cx) / 2} ${arcY}, ${t.cx} ${t.y + t.height}`}
                         fill="none"
-                        stroke={highlighted ? '#0E7490' : '#94A3B8'}
+                        stroke={highlighted ? strokeColor : '#94A3B8'}
                         strokeWidth={highlighted ? 1.5 : 1}
                         strokeDasharray="5 4"
                         strokeOpacity={highlighted ? 0.75 : 0.25}
                       />
                     );
-                  })}
+                  });
+                })()}
               </g>
 
               {/* Edge Layer 4: Drug --[TARGETS_WITH_MOA]--> Target (solid for curated MoA/assay, dashed for clinical precedence/literature) */}
@@ -976,6 +1006,7 @@ export function EvidenceNetworkView({
                   if (!rect) return null;
                   const isSelected = resolvedSelectedId === node.id;
                   const highlighted = isNodeHighlighted(node.id);
+                  const isEnriched = Boolean(node.metadata.isEnriched);
 
                   return (
                     <g
@@ -1000,17 +1031,33 @@ export function EvidenceNetworkView({
                         width={rect.width}
                         height={rect.height}
                         rx="8"
-                        fill="#F0F9FF"
-                        stroke={isSelected ? '#0F172A' : '#06B6D4'}
-                        strokeWidth={isSelected ? 2.2 : 1.2}
+                        fill={isEnriched ? '#ECFDF5' : '#F0F9FF'}
+                        stroke={
+                          isSelected
+                            ? '#0F172A'
+                            : isEnriched
+                              ? '#10B981'
+                              : '#06B6D4'
+                        }
+                        strokeWidth={isSelected ? 2.2 : isEnriched ? 1.5 : 1.2}
                       />
                       <text
                         x={rect.x + 10}
                         y={rect.y + 17}
                         className="fill-[#0F172A] text-[10.5px] font-semibold"
                       >
-                        {truncateLabel(node.label, 21)}
+                        {truncateLabel(node.label, isEnriched ? 15 : 21)}
                       </text>
+                      {isEnriched && (
+                        <text
+                          x={rect.x + rect.width - 8}
+                          y={rect.y + 16}
+                          textAnchor="end"
+                          className="fill-emerald-700 text-[8.5px] font-bold"
+                        >
+                          Enriched
+                        </text>
+                      )}
                       <text
                         x={rect.x + 10}
                         y={rect.y + 31}
@@ -1318,6 +1365,43 @@ export function EvidenceNetworkView({
                 )}
               </div>
 
+              {/* Pathway-specific: Reactome Over-Representation Enrichment Badge */}
+              {selectedNode.type === 'Pathway' &&
+                Boolean(selectedNode.metadata.isEnriched) && (
+                  <div className="px-5 py-3.5 bg-emerald-50/50 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-100/80 px-2 py-0.5 text-[10.5px] font-semibold text-emerald-900">
+                        Reactome Enriched Pathway
+                      </span>
+                      {typeof selectedNode.metadata.enrichedFound === 'number' &&
+                        typeof selectedNode.metadata.enrichedTotal === 'number' && (
+                          <span className="font-mono text-[11px] font-semibold text-emerald-900 tabular-nums">
+                            {selectedNode.metadata.enrichedFound}/
+                            {selectedNode.metadata.enrichedTotal} targets
+                          </span>
+                        )}
+                    </div>
+                    <div className="flex flex-wrap gap-3 font-mono text-[10.5px] text-slate-600 tabular-nums">
+                      {typeof selectedNode.metadata.enrichedFdr === 'number' && (
+                        <span>
+                          FDR:{' '}
+                          {selectedNode.metadata.enrichedFdr < 0.001
+                            ? selectedNode.metadata.enrichedFdr.toExponential(1)
+                            : selectedNode.metadata.enrichedFdr.toFixed(3)}
+                        </span>
+                      )}
+                      {typeof selectedNode.metadata.enrichedPValue === 'number' && (
+                        <span>
+                          p-value:{' '}
+                          {selectedNode.metadata.enrichedPValue < 0.001
+                            ? selectedNode.metadata.enrichedPValue.toExponential(1)
+                            : selectedNode.metadata.enrichedPValue.toFixed(3)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
               {/* Target-specific: 6-Dimension Target Evidence Profile Badges */}
               {selectedTargetRecord && (
                 <div className="px-5 py-3.5 space-y-2">
@@ -1346,6 +1430,18 @@ export function EvidenceNetworkView({
                       );
                     })}
                   </div>
+                </div>
+              )}
+
+              {/* Target-specific: On-Demand AlphaFold DB v6 Structure Metadata */}
+              {selectedTargetRecord?.uniprotId && (
+                <div className="px-5 py-3.5">
+                  <AlphaFoldCard
+                    uniprotId={selectedTargetRecord.uniprotId}
+                    targetSymbol={selectedTargetRecord.approvedSymbol}
+                    compact
+                    onAuditUpdate={onAlphaFoldAudit}
+                  />
                 </div>
               )}
 
@@ -1398,6 +1494,91 @@ export function EvidenceNetworkView({
                           );
                         })}
                       </div>
+                    </div>
+                  )}
+
+                  {/* Drug-specific: ClinicalTrials.gov v2 IN_TRIAL_FOR studies */}
+                  {selectedCandidateRecord.clinicalTrials && (
+                    <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold text-slate-700">
+                          ClinicalTrials.gov v2 ({selectedTrialEdges.length})
+                        </p>
+                        {selectedCandidateRecord.clinicalTrials.status ===
+                          'unavailable' && (
+                          <span className="rounded-full border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[9.5px] font-semibold text-slate-600">
+                            Unavailable
+                          </span>
+                        )}
+                      </div>
+                      {selectedTrialEdges.length > 0 ? (
+                        <ul className="space-y-1.5 max-h-36 overflow-y-auto pr-0.5">
+                          {selectedTrialEdges.map((edge) => {
+                            const nctId = String(edge.metadata?.nctId ?? '');
+                            const overallStatus = String(
+                              edge.metadata?.overallStatus ?? ''
+                            );
+                            const briefTitle = String(
+                              edge.metadata?.briefTitle ?? edge.label
+                            );
+                            const studyUrl = String(
+                              edge.metadata?.studyUrl ??
+                                `https://clinicaltrials.gov/study/${encodeURIComponent(
+                                  nctId
+                                )}`
+                            );
+                            const isTerm =
+                              overallStatus === 'TERMINATED' ||
+                              overallStatus === 'WITHDRAWN' ||
+                              overallStatus === 'SUSPENDED';
+                            const isActive =
+                              overallStatus === 'RECRUITING' ||
+                              overallStatus === 'ACTIVE_NOT_RECRUITING' ||
+                              overallStatus === 'NOT_YET_RECRUITING';
+
+                            return (
+                              <li
+                                key={edge.id}
+                                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 space-y-0.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <a
+                                    href={studyUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#0E7490] hover:underline"
+                                  >
+                                    <span>{nctId}</span>
+                                    <ExternalLink
+                                      className="h-2.5 w-2.5"
+                                      aria-hidden="true"
+                                    />
+                                  </a>
+                                  <span
+                                    className={`rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                                      isTerm
+                                        ? 'bg-rose-50 text-rose-800'
+                                        : isActive
+                                          ? 'bg-emerald-50 text-emerald-800'
+                                          : 'bg-cyan-50 text-[#0E7490]'
+                                    }`}
+                                  >
+                                    {overallStatus.replace(/_/g, ' ')}
+                                  </span>
+                                </div>
+                                <p className="text-[10.5px] leading-snug text-slate-600 line-clamp-2">
+                                  {briefTitle}
+                                </p>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      ) : selectedCandidateRecord.clinicalTrials.status ===
+                        'ok' ? (
+                        <p className="text-[11px] text-slate-500">
+                          No matching ClinicalTrials.gov v2 studies retrieved.
+                        </p>
+                      ) : null}
                     </div>
                   )}
                 </div>

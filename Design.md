@@ -33,34 +33,38 @@
 │   │   ├── httpClient.ts                  # Timeout-enforced JSON/XML fetch wrappers with bounded backoff
 │   │   ├── openTargetsService.ts          # Open Targets GraphQL API v4 + ontology-based disease resolution
 │   │   ├── targetEvidenceProfileBuilder.ts # Builds 6 independent TargetEvidenceProfile dimensions (no composite score)
+│   │   ├── reactomeService.ts             # Zero-auth Reactome AnalysisService pathway over-representation projection
+│   │   ├── alphafoldService.ts            # Zero-auth on-demand AlphaFold DB v6 target structure metadata + cache
 │   │   ├── chemblService.ts               # EMBL-EBI ChEMBL REST API integration
 │   │   ├── pubmedService.ts               # NCBI PubMed E-utilities (esearch, esummary, batched XML efetch)
 │   │   ├── pubmedClassifierService.ts     # Lightweight Gemini PubMed evidence classifier + deterministic fallback
+│   │   ├── clinicalTrialsService.ts       # Zero-auth ClinicalTrials.gov API v2 candidate trial reality check
 │   │   ├── candidateAssessmentService.ts  # Deterministic pre-Gemini 4-tier prioritization & 5-row checklist (P1.2)
-│   │   ├── citationValidationService.ts   # Post-validation citation guard stripping ungrounded IDs (P1.3)
+│   │   ├── citationValidationService.ts   # Post-validation citation guard stripping ungrounded IDs including NCT (P1.3)
 │   │   └── geminiService.ts               # Server-side @google/genai 4-section evidence-linked synthesis
 │   ├── agents/
-│   │   ├── biologyAgent.ts                # Stage 2: Open Targets ontology resolution, targets & pathways
+│   │   ├── biologyAgent.ts                # Stage 2: Open Targets targets/pathways + non-blocking Reactome enrichment
 │   │   ├── repurposingAgent.ts            # Stage 3: ChEMBL target-to-drug mechanisms & indications
-│   │   ├── evidenceCriticAgent.ts         # Stage 4: PubMed retrieval, classification, categorization & risk flags
+│   │   ├── evidenceCriticAgent.ts         # Stage 4: PubMed audit, categorization, risk flags + ClinicalTrials.gov v2
 │   │   └── programLeadAgent.ts            # Stage 1 & Compilation: Sequential coordinator & SSE emitter
 │   └── routes/
-│       └── analysisRoutes.ts              # Express routes (/api/health, /api/diseases/*, /api/analysis/run)
+│       └── analysisRoutes.ts              # Express routes (/api/health, /api/diseases/*, /api/targets/:uniprotId/alphafold, /api/analysis/run)
 └── src/
     ├── index.css                          # Tailwind CSS v4 & typography variables
     ├── App.tsx                            # Focused 6-screen navigation shell sharing disease & SSE run state
     ├── services/
-    │   ├── apiClient.ts                   # Browser client communicating strictly with /api/*
+    │   ├── apiClient.ts                   # Browser client communicating strictly with /api/* (including AlphaFold proxy)
     │   └── reportPersistence.ts           # P2.3 drugnova.run.v2 JSON export & localStorage history cache
     └── components/
         ├── Header.tsx                     # Capsule-nova brand mark, 6-view nav bar & Export/Print controls
         ├── DiseaseSearchPanel.tsx         # Capsule-nova gradient hero, live Open Targets search & run bar
         ├── WorkflowProgress.tsx           # Connected 4-stage sequential stepper + stage execution log
         ├── ExecutiveSummaryPanel.tsx      # Ontology resolution popover, KPIs & 4-tab Evidence-Linked Synthesis
-        ├── CandidateCard.tsx              # 3-layer evidence card, Compare checkbox, classified PMIDs & safety flags
-        ├── CandidateComparisonModal.tsx   # P2.2 side-by-side 2–4 candidate evidence comparison matrix
-        ├── TargetLandscapeSection.tsx     # 6-dimension Target Evidence Profile cards & collapsible pathway chips
-        ├── EvidenceNetworkView.tsx        # P2.1 interactive Session Knowledge Graph & 1-hop inspector drawer
+        ├── CandidateCard.tsx              # 3-layer evidence card, ClinicalTrials.gov v2 badge/list, Compare checkbox & safety flags
+        ├── CandidateComparisonModal.tsx   # P2.2 side-by-side 2–4 candidate matrix including Clinical Trials row
+        ├── AlphaFoldCard.tsx              # On-demand AlphaFold Structure (v6) metadata & CIF/PDB download card
+        ├── TargetLandscapeSection.tsx     # Enriched Pathways (Reactome), 6D target profiles & on-demand AlphaFold trigger
+        ├── EvidenceNetworkView.tsx        # P2.1 interactive Session KG (IN_TRIAL_FOR, Enriched pathways, AlphaFold inspector)
         ├── RunHistoryMenu.tsx             # P2.3 compact saved-runs dropdown for instant disease switching
         └── ResultsDashboard.tsx           # Dedicated Candidates (with sticky compare bar) & Provenance views
 ```
@@ -317,10 +321,10 @@ export interface EvidenceLinkedSynthesis {
 ```
 
 ### Post-Validation Guard (`server/services/citationValidationService.ts`)
-- Builds an exact allowlist of retrieved identifiers from the active run (`ENSG...`, `CHEMBL...`, `PMID:...`, `MONDO:...` / `MONDO_...`, `EFO:...` / `EFO_...`).
+- Builds an exact allowlist of retrieved identifiers from the active run (`ENSG...`, `CHEMBL...`, `PMID:...`, `NCT\d{8}` from retrieved ClinicalTrials.gov v2 studies, `MONDO:...` / `MONDO_...`, `EFO:...` / `EFO_...`).
 - Verifies every citation entry in `citations[]` and scans inline text strings across all four sections.
-- Strips any ungrounded or hallucinated ID before rendering, records it in `validation.strippedUngroundedCitations`, and logs a warning plus a report-level notice if any citation was pruned.
-- Validated citation IDs render in `ExecutiveSummaryPanel.tsx` as clickable external verification links to Open Targets, ChEMBL, and PubMed alongside the verified/stripped audit count.
+- Strips any ungrounded or hallucinated ID (including ungrounded `NCT` IDs) before rendering, records it in `validation.strippedUngroundedCitations`, and logs a warning plus a report-level notice if any citation was pruned.
+- Validated citation IDs render in `ExecutiveSummaryPanel.tsx` as clickable external verification links to Open Targets, ChEMBL, PubMed, and ClinicalTrials.gov (`https://clinicaltrials.gov/study/{nctId}`) alongside the verified/stripped audit count.
 
 ---
 
@@ -391,13 +395,14 @@ export interface SessionKnowledgeGraph {
 | `PARTICIPATES_IN` | `Target → Pathway` | Open Targets | Reactome pathway memberships from Stage 2 (`target.pathways`). Optional toggle pill in the Network view; solid cyan edges. |
 | `TARGETS_WITH_MOA` | `Drug → Target` | ChEMBL | Preserves **every** multi-target / multi-mechanism `DrugTargetEdge` from `candidate.edges` keyed by `moa:${edge.edgeId}` with `evidenceType = formatInteractionLabel(edge)`. Rendered **solid** for `curated_mechanism_of_action` / `direct_binding_assay` and **dashed** for `clinical_precedence` / `literature_co_occurrence` / `inferred_fallback`. |
 | `INDICATED_FOR` | `Drug → Disease` | ChEMBL | Emitted for `existing_treatment` and `previously_investigated` candidates with explicit disease indication or clinical precedent. Rendered as dashed clinical-precedence arcs. |
+| `IN_TRIAL_FOR` | `Drug → Disease` | ClinicalTrials.gov v2 | Optional additive edges emitted from deduplicated retrieved `NCT` studies on `candidate.clinicalTrials.studies`, preserving `overallStatus`, `phases`, `startDate`, and clickable `studyUrl` links in the Network inspector. |
 | `SUPPORTED_BY` | `Drug → Publication` | PubMed | Connects each drug to deduplicated `Publication` nodes (`pub:PMID:<pmid>`) from `candidate.literature.classifiedRecords`, preserving `diseaseMatch` and `evidenceClass`. Surfaced as clickable PubMed links in the inspector drawer. |
 | `HAS_SAFETY_FLAG` | `Drug → SafetyFlag` | ChEMBL / PubMed | Connects drugs to canonical `SafetyFlag` nodes derived from ChEMBL black-box / withdrawn flags and Stage 4 critic risk flags. Optional toggle pill in the Network view; amber/rose tinted nodes and dashed edges. |
 
 ### Interactive Network Screen (`src/components/EvidenceNetworkView.tsx`)
-- Displays a compact top summary strip reporting `stats.nodeCount`, `stats.edgeCount`, and per-predicate counts directly from `buildSessionKG(report)`.
-- Renders an interactive tripartite SVG layout (`Disease → Target → Drug`) with optional toggle pills to show/hide `Pathway` and `SafetyFlag` columns, plus drugged-target and deterministic 4-tier filters.
-- Clicking any node highlights its immediate 1-hop neighborhood and populates the right-side inspector drawer with linked KG edges, 6-dimension target profile badges, ChEMBL mechanisms, safety flags, clickable PMIDs, and deep links to the `Targets & Pathways` and `Candidates` screens.
+- Displays a compact top summary strip reporting `stats.nodeCount`, `stats.edgeCount`, and per-predicate counts (including `IN_TRIAL_FOR`) directly from `buildSessionKG(report)`.
+- Renders an interactive tripartite SVG layout (`Disease → Target → Drug`) with optional toggle pills to show/hide `Pathway` (tagging Reactome-confirmed nodes with an `"Enriched"` badge) and `SafetyFlag` columns, plus drugged-target and deterministic 4-tier filters.
+- Clicking any node highlights its immediate 1-hop neighborhood and populates the right-side inspector drawer with linked KG edges, 6-dimension target profile badges, on-demand AlphaFold DB v6 structure metadata (for UniProt-mapped targets), ChEMBL mechanisms, safety flags, clickable `NCT` trial links, clickable PMIDs, and deep links to the `Targets & Pathways` and `Candidates` screens.
 
 ---
 
@@ -419,9 +424,10 @@ export interface SessionKnowledgeGraph {
   - `schemaVersion` (`"drugnova.run.v2"`), `exportedAt`, `runId`, `generatedAt`
   - `disease` and `ontologyResolution`
   - `targetProfiles` (all retrieved Open Targets genes + 6-dimension `evidenceProfile` + Reactome pathways + tractability)
-  - `candidateAssessments` (all ChEMBL multi-target edges, deterministic 4-tier assessments, 5-row checklists, classified PubMed records, safety flags, and Gemini appraisals)
+  - `candidateAssessments` (all ChEMBL multi-target edges, deterministic 4-tier assessments, 5-row checklists, classified PubMed records, optional `clinicalTrials` reality check, safety flags, and Gemini appraisals)
+  - `reactomeEnrichment` (optional additive Reactome AnalysisService over-representation results when retrieved)
   - `executiveSummary` (including citation-validated 4-section `evidenceLinkedSynthesis`)
-  - `sessionKG` (full deterministic `SessionKnowledgeGraph` nodes, edges, and stats)
+  - `sessionKG` (full deterministic `SessionKnowledgeGraph` nodes, edges including `IN_TRIAL_FOR`, and stats)
   - `provenance` (`stages`, `audits`, `warnings`)
 - **Print / Save PDF:** Available via `"Print / Save PDF"` in the Header and `Provenance` screen, paired with `@media print` rules in `src/index.css` that hide interactive navigation chrome, sticky comparison bars, and dropdown menus for clean browser PDF output.
 
@@ -434,7 +440,42 @@ export interface SessionKnowledgeGraph {
 
 ---
 
-## 12. Configuration & Security
+## 12. Zero-Auth Additive Biomedical Enrichments
+
+All three integrations below are strictly additive and non-blocking (never altering the 4-stage pipeline order or existing P0/P1/P2 schemas, and degrading gracefully to explicit `"Unavailable"` UI states on timeout or HTTP 404). Each source logs its status (`ok | partial | skipped | unavailable`) inside the Provenance API audit table.
+
+### 1. ClinicalTrials.gov API v2 (`server/services/clinicalTrialsService.ts`)
+- **Endpoint:** `GET https://clinicaltrials.gov/api/v2/studies?query.cond={diseaseName}&query.intr={drugName}&pageSize=5` (executed non-blockingly at the end of Stage 4 with bounded concurrency = 3 and 9 s timeout).
+- **Parsed Fields:** Extracts `nctId`, `briefTitle`, `overallStatus`, `phases`, and `startDateStruct.date` from each study's `protocolSection`, deduplicates strictly by normalized `NCT\d{8}` ID, and computes `activeCount`, `completedCount`, `terminatedOrWithdrawnCount`, and `highestPhase`.
+- **Optional Schema:** Stored on `RepurposingCandidate.clinicalTrials?: CandidateClinicalTrialsSummary`.
+- **UI & KG Integration:** Compact `"Trials: X"` badge and expandable NCT list on `CandidateCard.tsx`, `"Clinical Trials"` row in `CandidateComparisonModal.tsx`, `IN_TRIAL_FOR` edges + clickable `NCT` links in `EvidenceNetworkView.tsx`, and verified `NCT\d{8}` citation support in `citationValidationService.ts` and `ExecutiveSummaryPanel.tsx`.
+
+### 2. AlphaFold DB v6 Target Structure Metadata & Toggleable 3Dmol.js Apo Preview (`server/services/alphafoldService.ts`, `src/components/AlphaFoldCard.tsx`, `src/components/AlphaFold3DViewer.tsx`)
+- **Metadata Proxy Endpoint:** On-demand proxy route `GET /api/targets/:uniprotId/alphafold` → `GET https://alphafold.ebi.ac.uk/api/prediction/{uniprotId}`, strictly triggered only when a user inspects a UniProt-mapped target (never called in bulk during the 4-stage pipeline) and cached in memory on both server (bounded Map, max 250 entries) and client.
+- **Allowlisted Structure Coordinate Proxy:** `GET /api/targets/:uniprotId/alphafold/structure?format=pdb|cif` strictly validates `:uniprotId` and `format` (`pdb` or `cif`), derives the upstream coordinate URL exclusively from verified AlphaFold DB v6 metadata on allowlisted `https://*.ebi.ac.uk` hosts (never accepting client-supplied URLs), enforces a 12 MB response byte ceiling and bounded 20-entry server cache, and returns `text/plain; charset=utf-8` with `X-Content-Type-Options: nosniff` and `X-Structure-Format` headers.
+- **2026 API v6 Compliance:** Extracts only current v6 fields (`entryId`, `uniprotAccession`, `sequenceStart`, `sequenceEnd`, `globalMetricValue` mean pLDDT, `pdbUrl`, `cifUrl`, `modelEntityId`) and never references deprecated fields (`uniprotStart`, `uniprotEnd`, `uniprotSequence`, `isReviewed`, `paeImageUrl`).
+- **Collapsed-by-Default 3Dmol.js Apo Preview:** Inside the secondary `"AlphaFold Structure (v6)"` card (in `EvidenceNetworkView.tsx`'s inspector drawer and `TargetLandscapeSection.tsx`), a collapsed-by-default `"3D View (Apo)"` toggle button lazily loads `3dmol@3.0.0` via dynamic `import('3dmol')`, fetches coordinates strictly through `/api/targets/:uniprotId/alphafold/structure`, applies cartoon rendering colored by per-residue AlphaFold pLDDT (`b`-factor bands: `>=90` `#0053D6`, `70–90` `#65CBF3`, `50–70` `#FFDB13`, `<50` `#FF7D45`), and explicitly labels the viewport `"Predicted apo structure (no docked ligand/binding pose)"`. On collapse, target switch, or unmount, in-flight requests abort and WebGL resources are disposed cleanly (`viewer.clear()`, `viewer.destroy()`, `WEBGL_lose_context`). If WebGL or coordinate retrieval fails, a graceful fallback preserves the AlphaFold DB Entry, CIF, and PDB links.
+
+### 3. Reactome Pathway Enrichment (`server/services/reactomeService.ts`)
+- **Endpoint:** `POST https://reactome.org/AnalysisService/identifiers/projection?pageSize=10` submitting top target gene symbols / UniProt accessions as `Content-Type: text/plain` (one identifier per line) non-blockingly at the end of Stage 2.
+- **Parsed Fields:** Extracts `stId`, `name`, `entities.found`, `entities.total`, `entities.pValue`, and `entities.fdr` into `AnalysisReport.reactomeEnrichment?: ReactomeEnrichmentSummary`.
+- **UI & KG Integration:** Compact `"Enriched Pathways (Reactome)"` panel in `TargetLandscapeSection.tsx` with hit counts, FDR/p-value badges, and `https://reactome.org/content/detail/{stId}` links, plus `"Enriched"` indicators on matching Reactome pathway chips and `Pathway` nodes in `EvidenceNetworkView.tsx`.
+
+---
+
+## 13. Cancellable Analysis Runs & Hardened Report Export
+
+### Cancellable `"Run Analysis"` (`AbortController` + Monotonic Run IDs)
+- **Client-Side Run Tracking (`src/App.tsx`, `Header.tsx`, `DiseaseSearchPanel.tsx`, `WorkflowProgress.tsx`):** Each analysis launch increments a monotonic `activeRunSeqRef` counter and creates a fresh `AbortController`. While running, `"Run Analysis"` swaps to `"Stop Analysis"` in the sticky Header, Hero search card, and loading empty views. Clicking `"Stop Analysis"` advances `activeRunSeqRef`, calls `controller.abort()`, transitions the UI cleanly to `"Cancelled"` without treating cancellation as a fatal crash, preserves saved `localStorage` history, and ignores any late SSE frames or responses from superseded run IDs.
+- **Server-Side Disconnect Propagation (`server/routes/analysisRoutes.ts`, `server/services/httpClient.ts`, `server/agents/*`):** `POST /api/analysis/run` binds `req.on('aborted')` and `res.on('close')` (when `!res.writableEnded`) to a server-side `AbortController` whose `signal` flows through `runMultiAgentWorkflow` into all four agents, outbound `fetch` calls, PubMed rate-limit sleeps, and Gemini calls so backend work stops promptly on disconnect.
+
+### Hardened JSON & Print / Save PDF Export (`src/services/reportPersistence.ts`, `src/components/ExportFeedbackBanner.tsx`)
+- **Sanitized `drugnova-run-v2.json` Export:** Validates that an active report is loaded, strips circular references and non-serializable values via `safeSerializeJson`, triggers a `Blob` download named **`drugnova-run-v2.json`** (`schemaVersion: "drugnova.run.v2"`), and surfaces `ExportFeedbackBanner` in both Header and Provenance with one-click `"Download drugnova-run-v2.json"` and `"Copy JSON"` fallbacks (with textarea `execCommand` fallback) for sandboxed preview iframes.
+- **Direct Print / Save PDF:** Calls `window.print()` synchronously inside the user click handler (never using `window.open`), detects `beforeprint` dispatch or blocked print exceptions, and displays explicit success or fallback instructions in both Header and Provenance.
+
+---
+
+## 14. Configuration & Security
 
 All configuration is centralized in `server/config.ts` and read from server environment variables (documented in `.env.example`):
 
@@ -448,5 +489,5 @@ All configuration is centralized in `server/config.ts` and read from server envi
 
 ### Security Controls
 - **Server-Side Secret Boundary:** `@google/genai` and all external biomedical API calls execute strictly on the Node.js server; `server/logger.ts` automatically redacts sensitive key fields.
-- **Input Validation & Allowlisted Hosts:** Ontology IDs are validated against strict regex patterns, numeric limits are clamped, and external service URLs are fixed in `server/config.ts`.
-- **Safe Link Rendering:** External links (`Open Targets`, `ChEMBL`, `PubMed`) are restricted to verified `https://` URLs with `rel="noopener noreferrer"`.
+- **Input Validation, Size Caps & Allowlisted Hosts:** Ontology IDs (`MONDO_*`/`EFO_*`), UniProt accessions (`/api/targets/:uniprotId/alphafold`), and structure formats (`pdb` | `cif`) are validated against strict rules before issuing outbound requests; numeric limits are clamped; structure proxy files derive URLs strictly from verified AlphaFold DB v6 metadata on `https://*.ebi.ac.uk` with a 12 MB size ceiling.
+- **Safe Link Rendering:** External links (`Open Targets`, `ChEMBL`, `PubMed`, `ClinicalTrials.gov`, `AlphaFold DB`, `Reactome`) and returned AlphaFold `pdbUrl`/`cifUrl` download links are restricted to verified `https://` allowlisted hosts with `rel="noopener noreferrer"`.

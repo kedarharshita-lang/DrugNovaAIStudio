@@ -8,7 +8,11 @@
 
 import { config } from '../config.ts';
 import { logger } from '../logger.ts';
-import { fetchJsonWithRetry } from './httpClient.ts';
+import {
+  fetchJsonWithRetry,
+  isAbortError,
+  throwIfAborted,
+} from './httpClient.ts';
 import type {
   BiologicalTarget,
   DrugIndicationRecord,
@@ -122,7 +126,8 @@ function isSafeHttpUrl(url?: string | null): string | null {
 }
 
 async function resolveHumanChemblTargets(
-  uniprotId: string
+  uniprotId: string,
+  signal?: AbortSignal
 ): Promise<Array<{ targetChemblId: string; prefName: string }>> {
   const url = `${config.apis.chemblBaseUrl}/target.json?target_components__accession=${encodeURIComponent(
     uniprotId
@@ -133,6 +138,7 @@ async function resolveHumanChemblTargets(
     url,
     timeoutMs: 10_000,
     maxRetries: 1,
+    signal,
   });
 
   const targets = data.targets ?? [];
@@ -151,7 +157,8 @@ async function resolveHumanChemblTargets(
 
 async function fetchMechanismsForTarget(
   targetChemblId: string,
-  maxRecords = 20
+  maxRecords = 20,
+  signal?: AbortSignal
 ): Promise<ChemblMechanismRecord[]> {
   const url = `${config.apis.chemblBaseUrl}/mechanism.json?target_chembl_id=${encodeURIComponent(
     targetChemblId
@@ -162,13 +169,15 @@ async function fetchMechanismsForTarget(
     url,
     timeoutMs: 10_000,
     maxRetries: 1,
+    signal,
   });
 
   return (data.mechanisms ?? []).slice(0, maxRecords);
 }
 
 async function fetchMoleculeDetailsBatch(
-  moleculeIds: string[]
+  moleculeIds: string[],
+  signal?: AbortSignal
 ): Promise<Map<string, ChemblMoleculeRecord>> {
   const map = new Map<string, ChemblMoleculeRecord>();
   if (moleculeIds.length === 0) return map;
@@ -179,6 +188,7 @@ async function fetchMoleculeDetailsBatch(
     'molecule_chembl_id,pref_name,molecule_type,max_phase,first_approval,black_box_warning,withdrawn_flag,withdrawn_reason,oral,parenteral,atc_classifications';
 
   for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    throwIfAborted(signal);
     const chunk = uniqueIds.slice(i, i + chunkSize);
     const url = `${config.apis.chemblBaseUrl}/molecule.json?molecule_chembl_id__in=${encodeURIComponent(
       chunk.join(',')
@@ -189,6 +199,7 @@ async function fetchMoleculeDetailsBatch(
       url,
       timeoutMs: 12_000,
       maxRetries: 1,
+      signal,
     });
 
     for (const mol of data.molecules ?? []) {
@@ -202,7 +213,8 @@ async function fetchMoleculeDetailsBatch(
 }
 
 async function fetchDrugIndicationsBatch(
-  moleculeIds: string[]
+  moleculeIds: string[],
+  signal?: AbortSignal
 ): Promise<Map<string, DrugIndicationRecord[]>> {
   const map = new Map<string, DrugIndicationRecord[]>();
   if (moleculeIds.length === 0) return map;
@@ -213,9 +225,11 @@ async function fetchDrugIndicationsBatch(
     'molecule_chembl_id,efo_id,efo_term,mesh_heading,max_phase_for_ind';
 
   for (let i = 0; i < uniqueIds.length; i += concurrency) {
+    throwIfAborted(signal);
     const batch = uniqueIds.slice(i, i + concurrency);
     await Promise.all(
       batch.map(async (molId) => {
+        throwIfAborted(signal);
         const url = `${config.apis.chemblBaseUrl}/drug_indication.json?molecule_chembl_id=${encodeURIComponent(
           molId
         )}&order_by=-max_phase_for_ind&limit=40&only=${fields}`;
@@ -226,6 +240,7 @@ async function fetchDrugIndicationsBatch(
             url,
             timeoutMs: 10_000,
             maxRetries: 1,
+            signal,
           });
 
           const list: DrugIndicationRecord[] = [];
@@ -251,6 +266,9 @@ async function fetchDrugIndicationsBatch(
           );
           map.set(molId, list);
         } catch (err) {
+          if (isAbortError(err) || signal?.aborted) {
+            throw err;
+          }
           logger.warn('chemblService', 'Partial failure fetching drug indications', {
             molId,
             error: err instanceof Error ? err.message : String(err),
@@ -289,8 +307,10 @@ export function buildDrugTargetEdgeId(
  */
 export async function fetchDrugCandidatesForTargets(
   targets: BiologicalTarget[],
-  maxCandidates: number
+  maxCandidates: number,
+  signal?: AbortSignal
 ): Promise<ChemblRepurposingResult> {
+  throwIfAborted(signal);
   const warnings: string[] = [];
   const rawLinks: Array<{
     chemblId: string;
@@ -304,17 +324,27 @@ export async function fetchDrugCandidatesForTargets(
   // Query targets with bounded concurrency (6 at a time) for faster response times
   const concurrency = 6;
   for (let i = 0; i < targetsWithUniprot.length; i += concurrency) {
+    throwIfAborted(signal);
     const batch = targetsWithUniprot.slice(i, i + concurrency);
     await Promise.all(
       batch.map(async (target) => {
+        throwIfAborted(signal);
         if (!target.uniprotId) return;
         try {
-          const chemblTargets = await resolveHumanChemblTargets(target.uniprotId);
+          const chemblTargets = await resolveHumanChemblTargets(
+            target.uniprotId,
+            signal
+          );
           if (chemblTargets.length === 0) return;
 
           let foundForTarget = false;
           for (const ct of chemblTargets) {
-            const mechanisms = await fetchMechanismsForTarget(ct.targetChemblId, 20);
+            throwIfAborted(signal);
+            const mechanisms = await fetchMechanismsForTarget(
+              ct.targetChemblId,
+              20,
+              signal
+            );
             if (mechanisms.length === 0) continue;
             foundForTarget = true;
 
@@ -377,6 +407,9 @@ export async function fetchDrugCandidatesForTargets(
             targetsWithDrugs += 1;
           }
         } catch (err) {
+          if (isAbortError(err) || signal?.aborted) {
+            throw err;
+          }
           warnings.push(
             `ChEMBL target lookup failed for ${target.approvedSymbol} (${target.uniprotId}): ${
               err instanceof Error ? err.message : String(err)
@@ -441,8 +474,9 @@ export async function fetchDrugCandidatesForTargets(
   }
 
   // Sort candidate molecules: prefer higher clinical phase, then best Open Targets rank, then edge count
+  throwIfAborted(signal);
   const allMoleculeIds = Array.from(groupedByChemblId.keys());
-  const moleculeMap = await fetchMoleculeDetailsBatch(allMoleculeIds);
+  const moleculeMap = await fetchMoleculeDetailsBatch(allMoleculeIds, signal);
 
   const enriched = allMoleculeIds
     .map((molId) => {
@@ -509,8 +543,9 @@ export async function fetchDrugCandidatesForTargets(
     }
   }
 
+  throwIfAborted(signal);
   const selectedIds = selected.map((s) => s.molId);
-  const indicationsMap = await fetchDrugIndicationsBatch(selectedIds);
+  const indicationsMap = await fetchDrugIndicationsBatch(selectedIds, signal);
 
   const candidates: ChemblCandidateRecord[] = selected.map(
     ({ molId, mol, drugName, edges, targetCount, mechanismCount, maxPhase }) => ({

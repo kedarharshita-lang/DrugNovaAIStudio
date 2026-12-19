@@ -13,9 +13,38 @@ import {
   isValidDiseaseOntologyId,
   searchDiseases,
 } from '../services/openTargetsService.ts';
+import {
+  fetchAlphaFoldStructureFile,
+  fetchAlphaFoldStructureMetadata,
+  normalizeAndValidateUniprotId,
+  normalizeStructureFormat,
+} from '../services/alphafoldService.ts';
+import { ExternalApiError, isAbortError } from '../services/httpClient.ts';
 import type { AnalysisRequest, AnalysisStreamEvent } from '../../shared/types.ts';
 
 export const analysisRouter = Router();
+
+function createRequestAbortController(req: Request, res: Response): {
+  controller: AbortController;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const abortIfOpen = () => {
+    if (!res.writableEnded && !controller.signal.aborted) {
+      controller.abort();
+    }
+  };
+  req.on('aborted', abortIfOpen);
+  res.on('close', abortIfOpen);
+
+  return {
+    controller,
+    cleanup: () => {
+      req.off('aborted', abortIfOpen);
+      res.off('close', abortIfOpen);
+    },
+  };
+}
 
 analysisRouter.get('/health', (_req: Request, res: Response) => {
   res.json({
@@ -41,15 +70,141 @@ analysisRouter.get('/diseases/search', async (req: Request, res: Response) => {
     return;
   }
 
+  const { controller, cleanup } = createRequestAbortController(req, res);
   try {
-    const results = await searchDiseases(rawQuery, 8);
-    res.json({ results });
+    const results = await searchDiseases(rawQuery, 8, controller.signal);
+    if (!res.writableEnded) {
+      res.json({ results });
+    }
   } catch (err) {
+    if (isAbortError(err) || controller.signal.aborted) {
+      return;
+    }
     const message = err instanceof Error ? err.message : 'Disease search failed';
     logger.error('analysisRoutes', 'Disease search endpoint error', { message });
-    res.status(502).json({ error: message });
+    if (!res.writableEnded) {
+      res.status(502).json({ error: message });
+    }
+  } finally {
+    cleanup();
   }
 });
+
+analysisRouter.get(
+  '/targets/:uniprotId/alphafold',
+  async (req: Request, res: Response) => {
+    const rawUniprotId =
+      typeof req.params.uniprotId === 'string' ? req.params.uniprotId : '';
+    const validId = normalizeAndValidateUniprotId(rawUniprotId);
+
+    if (!validId) {
+      res.status(400).json({
+        error:
+          'Invalid UniProt accession. Expected a standard UniProt ID such as P68871 or Q9Y6K9.',
+      });
+      return;
+    }
+
+    const { controller, cleanup } = createRequestAbortController(req, res);
+    try {
+      const metadata = await fetchAlphaFoldStructureMetadata(
+        validId,
+        controller.signal
+      );
+      if (!res.writableEnded) {
+        res.json(metadata);
+      }
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        return;
+      }
+      const message =
+        err instanceof Error ? err.message : 'AlphaFold DB v6 lookup failed';
+      logger.error('analysisRoutes', 'AlphaFold endpoint error', {
+        uniprotId: validId,
+        message,
+      });
+      if (!res.writableEnded) {
+        res.status(502).json({ error: message });
+      }
+    } finally {
+      cleanup();
+    }
+  }
+);
+
+analysisRouter.get(
+  '/targets/:uniprotId/alphafold/structure',
+  async (req: Request, res: Response) => {
+    const rawUniprotId =
+      typeof req.params.uniprotId === 'string' ? req.params.uniprotId : '';
+    const validId = normalizeAndValidateUniprotId(rawUniprotId);
+
+    if (!validId) {
+      res.status(400).json({
+        error:
+          'Invalid UniProt accession. Expected a standard UniProt ID such as P68871 or Q9Y6K9.',
+      });
+      return;
+    }
+
+    const format = normalizeStructureFormat(req.query.format);
+    if (!format) {
+      res.status(400).json({
+        error: 'Invalid structure format. Supported formats are "pdb" or "cif".',
+      });
+      return;
+    }
+
+    const { controller, cleanup } = createRequestAbortController(req, res);
+    try {
+      const structure = await fetchAlphaFoldStructureFile(
+        validId,
+        format,
+        controller.signal
+      );
+
+      if (res.writableEnded) return;
+
+      if (!structure) {
+        res.status(404).json({
+          error: `No AlphaFold DB v6 coordinate file available for UniProt ${validId}.`,
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('X-Structure-Format', structure.format);
+      res.setHeader('X-Structure-UniProt', structure.uniprotAccession);
+      if (structure.entryId) {
+        res.setHeader('X-Structure-Entry-Id', structure.entryId);
+      }
+      res.setHeader('Cache-Control', 'private, max-age=1800');
+      res.send(structure.content);
+    } catch (err) {
+      if (isAbortError(err) || controller.signal.aborted) {
+        return;
+      }
+      const statusCode =
+        err instanceof ExternalApiError && err.statusCode === 413 ? 413 : 502;
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'AlphaFold DB v6 structure proxy failed';
+      logger.warn('analysisRoutes', 'AlphaFold structure proxy error', {
+        uniprotId: validId,
+        format,
+        message,
+      });
+      if (!res.writableEnded) {
+        res.status(statusCode).json({ error: message });
+      }
+    } finally {
+      cleanup();
+    }
+  }
+);
 
 function parseAnalysisRequest(body: unknown): {
   valid: true;
@@ -137,14 +292,33 @@ analysisRouter.post('/analysis/run', async (req: Request, res: Response) => {
   const wantsStream =
     req.headers.accept?.includes('text/event-stream') || req.query.stream === 'true';
 
+  const { controller: runAbortController, cleanup } = createRequestAbortController(
+    req,
+    res
+  );
+
   if (!wantsStream) {
     try {
-      const report = await runMultiAgentWorkflow(parsed.data);
-      res.json(report);
+      const report = await runMultiAgentWorkflow(parsed.data, {
+        signal: runAbortController.signal,
+      });
+      if (!res.writableEnded) {
+        res.json(report);
+      }
     } catch (err) {
+      if (isAbortError(err) || runAbortController.signal.aborted) {
+        logger.info('analysisRoutes', 'Analysis run cancelled by client (JSON mode)', {
+          diseaseName: parsed.data.diseaseName,
+        });
+        return;
+      }
       const message = err instanceof Error ? err.message : 'Multi-agent analysis failed';
       logger.error('analysisRoutes', 'Analysis run failed (JSON mode)', { message });
-      res.status(502).json({ error: message });
+      if (!res.writableEnded) {
+        res.status(502).json({ error: message });
+      }
+    } finally {
+      cleanup();
     }
     return;
   }
@@ -156,15 +330,8 @@ analysisRouter.post('/analysis/run', async (req: Request, res: Response) => {
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
-  let closed = false;
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      closed = true;
-    }
-  });
-
   const sendEvent = (payload: AnalysisStreamEvent) => {
-    if (closed || res.writableEnded) return;
+    if (runAbortController.signal.aborted || res.writableEnded) return;
     res.write(`data: ${JSON.stringify(payload)}\n\n`);
   };
 
@@ -172,13 +339,21 @@ analysisRouter.post('/analysis/run', async (req: Request, res: Response) => {
     const report = await runMultiAgentWorkflow(parsed.data, {
       onStage: (stage) => sendEvent({ type: 'stage', stage }),
       onLog: (stage, message) => sendEvent({ type: 'log', stage, message }),
+      signal: runAbortController.signal,
     });
     sendEvent({ type: 'complete', report });
   } catch (err) {
+    if (isAbortError(err) || runAbortController.signal.aborted) {
+      logger.info('analysisRoutes', 'Analysis run cancelled by client (SSE mode)', {
+        diseaseName: parsed.data.diseaseName,
+      });
+      return;
+    }
     const message = err instanceof Error ? err.message : 'Multi-agent analysis failed';
     logger.error('analysisRoutes', 'Analysis run failed (SSE mode)', { message });
     sendEvent({ type: 'error', message });
   } finally {
+    cleanup();
     if (!res.writableEnded) {
       res.end();
     }

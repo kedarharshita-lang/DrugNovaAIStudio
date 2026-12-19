@@ -151,6 +151,11 @@ export function buildSessionKG(
   const nodeMap = new Map<string, SessionKGNode>();
   const edgeMap = new Map<string, SessionKGEdge>();
 
+  // Index Reactome over-representation hits by stId so matching Pathway nodes get Enriched metadata
+  const enrichedPathwayByStId = new Map(
+    (runResult.reactomeEnrichment?.pathways ?? []).map((p) => [p.stId, p])
+  );
+
   const addNode = (node: SessionKGNode) => {
     if (!nodeMap.has(node.id)) {
       nodeMap.set(node.id, node);
@@ -228,17 +233,25 @@ export function buildSessionKG(
 
     for (const pathway of target.pathways) {
       const pathwayNodeId = `pathway:${pathway.pathwayId}`;
+      const enriched = enrichedPathwayByStId.get(pathway.pathwayId);
       addNode({
         id: pathwayNodeId,
         type: 'Pathway',
         label: pathway.pathwayName,
-        subtitle: pathway.topLevelTerm || pathway.pathwayId,
-        sourceDb: 'Open Targets',
+        subtitle: enriched
+          ? `Enriched (${enriched.found}/${enriched.total}) · ${pathway.pathwayId}`
+          : pathway.topLevelTerm || pathway.pathwayId,
+        sourceDb: enriched ? 'Reactome' : 'Open Targets',
         externalUrl: `https://reactome.org/content/detail/${encodeURIComponent(pathway.pathwayId)}`,
         metadata: {
           pathwayId: pathway.pathwayId,
           pathwayName: pathway.pathwayName,
           topLevelTerm: pathway.topLevelTerm,
+          isEnriched: Boolean(enriched),
+          enrichedFound: enriched?.found ?? null,
+          enrichedTotal: enriched?.total ?? null,
+          enrichedPValue: enriched?.pValue ?? null,
+          enrichedFdr: enriched?.fdr ?? null,
         },
       });
 
@@ -286,6 +299,13 @@ export function buildSessionKG(
           candidate.literature.directDiseaseRelevantCount,
         totalDrugDiseaseHits: candidate.literature.totalDrugDiseaseHits,
         offDiseaseCount: candidate.literature.offDiseaseCount,
+        clinicalTrialsStatus: candidate.clinicalTrials?.status ?? null,
+        clinicalTrialsCount: candidate.clinicalTrials?.studies.length ?? 0,
+        clinicalTrialsActiveCount: candidate.clinicalTrials?.activeCount ?? 0,
+        clinicalTrialsTerminatedCount:
+          candidate.clinicalTrials?.terminatedOrWithdrawnCount ?? 0,
+        clinicalTrialsHighestPhase: candidate.clinicalTrials?.highestPhase ?? null,
+        clinicalTrialsStudies: candidate.clinicalTrials?.studies ?? [],
       },
     });
 
@@ -356,6 +376,30 @@ export function buildSessionKG(
         metadata: {
           tier: candidate.candidateAssessment.tier,
           tierLabel: candidate.candidateAssessment.tierLabel,
+        },
+      });
+    }
+
+    // ClinicalTrials.gov v2 IN_TRIAL_FOR edges (Drug -> Disease)
+    for (const study of candidate.clinicalTrials?.studies ?? []) {
+      const phaseLabel =
+        study.phases.length > 0 ? study.phases.join(', ') : 'Phase N/A';
+      addEdge({
+        id: `trial:${candidate.moleculeChemblId}:${study.nctId}`,
+        source: drugNodeId,
+        target: diseaseNodeId,
+        predicate: 'IN_TRIAL_FOR',
+        label: `${study.nctId} · ${study.overallStatus} (${phaseLabel})`,
+        sourceDb: 'ClinicalTrials.gov v2',
+        evidenceType: `ClinicalTrials.gov v2 (${study.overallStatus})`,
+        sourceType: 'clinical_precedence',
+        metadata: {
+          nctId: study.nctId,
+          briefTitle: study.briefTitle,
+          overallStatus: study.overallStatus,
+          phases: study.phases,
+          startDate: study.startDate,
+          studyUrl: study.studyUrl,
         },
       });
     }
@@ -457,6 +501,7 @@ export function buildSessionKG(
     PARTICIPATES_IN: 0,
     TARGETS_WITH_MOA: 0,
     INDICATED_FOR: 0,
+    IN_TRIAL_FOR: 0,
     SUPPORTED_BY: 0,
     HAS_SAFETY_FLAG: 0,
   };

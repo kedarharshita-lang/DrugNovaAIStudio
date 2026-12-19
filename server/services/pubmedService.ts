@@ -8,7 +8,13 @@
 
 import { config } from '../config.ts';
 import { logger } from '../logger.ts';
-import { fetchJsonWithRetry, fetchTextWithRetry } from './httpClient.ts';
+import {
+  fetchJsonWithRetry,
+  fetchTextWithRetry,
+  isAbortError,
+  sleepWithAbort,
+  throwIfAborted,
+} from './httpClient.ts';
 import type { LiteratureReference } from '../../shared/types.ts';
 
 interface ESearchResponse {
@@ -37,12 +43,13 @@ interface ESummaryResponse {
 
 let lastPubmedRequestAt = 0;
 
-async function waitForRateLimit(): Promise<void> {
+async function waitForRateLimit(signal?: AbortSignal): Promise<void> {
+  throwIfAborted(signal);
   const now = Date.now();
   const elapsed = now - lastPubmedRequestAt;
   const delayNeeded = config.limits.pubmedRequestDelayMs - elapsed;
   if (delayNeeded > 0) {
-    await new Promise((resolve) => setTimeout(resolve, delayNeeded));
+    await sleepWithAbort(delayNeeded, signal);
   }
   lastPubmedRequestAt = Date.now();
 }
@@ -163,7 +170,8 @@ function parsePubmedEfetchXml(xml: string): Map<string, PubmedAbstractMetadata> 
  * request across all retrieved PMIDs to minimize NCBI traffic and latency.
  */
 export async function fetchPubMedAbstractsByPmids(
-  pmids: string[]
+  pmids: string[],
+  signal?: AbortSignal
 ): Promise<Map<string, PubmedAbstractMetadata>> {
   const uniquePmids = Array.from(
     new Set(pmids.filter((id) => /^\d+$/.test(id.trim())))
@@ -173,9 +181,10 @@ export async function fetchPubMedAbstractsByPmids(
 
   const batchSize = 40;
   for (let i = 0; i < uniquePmids.length; i += batchSize) {
+    throwIfAborted(signal);
     const batch = uniquePmids.slice(i, i + batchSize);
     try {
-      await waitForRateLimit();
+      await waitForRateLimit(signal);
       const efetchUrl = `${config.apis.pubmedBaseUrl}/efetch.fcgi?${buildEutilsParams(
         { id: batch.join(',') },
         'xml'
@@ -183,12 +192,16 @@ export async function fetchPubMedAbstractsByPmids(
       const xml = await fetchTextWithRetry({
         service: 'PubMed',
         url: efetchUrl,
+        signal,
       });
       const parsed = parsePubmedEfetchXml(xml);
       for (const [pmid, meta] of parsed.entries()) {
         resultMap.set(pmid, meta);
       }
     } catch (err) {
+      if (isAbortError(err) || signal?.aborted) {
+        throw err;
+      }
       logger.warn('pubmedService', 'Batched PubMed efetch abstract retrieval failed', {
         batchCount: batch.length,
         error: err instanceof Error ? err.message : String(err),
@@ -217,7 +230,10 @@ export async function searchCandidateLiterature(params: {
   diseaseName: string;
   alternateDiseaseName?: string;
   maxRefs?: number;
+  signal?: AbortSignal;
 }): Promise<PubmedLiteratureResult> {
+  const { signal } = params;
+  throwIfAborted(signal);
   const maxRefs = params.maxRefs ?? config.limits.pubmedMaxRefsPerCandidate;
   const cleanDrug = sanitizeSearchTerm(params.drugName);
   const cleanDisease = sanitizeSearchTerm(params.diseaseName);
@@ -233,7 +249,7 @@ export async function searchCandidateLiterature(params: {
   const directQuery = `"${cleanDrug}"[Title/Abstract] AND ${diseaseClause}`;
   const pubmedSearchUrl = `${config.apis.pubmedWebBaseUrl}/?term=${encodeURIComponent(directQuery)}`;
 
-  await waitForRateLimit();
+  await waitForRateLimit(signal);
   const esearchUrl = `${config.apis.pubmedBaseUrl}/esearch.fcgi?${buildEutilsParams({
     term: directQuery,
     retmax: String(maxRefs),
@@ -243,6 +259,7 @@ export async function searchCandidateLiterature(params: {
   const searchData = await fetchJsonWithRetry<ESearchResponse>({
     service: 'PubMed',
     url: esearchUrl,
+    signal,
   });
 
   const totalHits = Number(searchData.esearchresult?.count || '0');
@@ -256,7 +273,7 @@ export async function searchCandidateLiterature(params: {
     const cleanTarget = sanitizeSearchTerm(params.targetSymbol);
     const targetQuery = `"${cleanTarget}"[Title/Abstract] AND ${diseaseClause}`;
     try {
-      await waitForRateLimit();
+      await waitForRateLimit(signal);
       const targetSearchUrl = `${config.apis.pubmedBaseUrl}/esearch.fcgi?${buildEutilsParams({
         term: targetQuery,
         retmax: String(Math.min(2, maxRefs)),
@@ -265,6 +282,7 @@ export async function searchCandidateLiterature(params: {
       const targetData = await fetchJsonWithRetry<ESearchResponse>({
         service: 'PubMed',
         url: targetSearchUrl,
+        signal,
       });
       const targetPmids = (targetData.esearchresult?.idlist ?? []).filter((id) => /^\d+$/.test(id));
       if (targetPmids.length > 0) {
@@ -273,6 +291,9 @@ export async function searchCandidateLiterature(params: {
         queryUsed = targetQuery;
       }
     } catch (err) {
+      if (isAbortError(err) || signal?.aborted) {
+        throw err;
+      }
       logger.warn('pubmedService', 'Fallback target+disease PubMed lookup failed', {
         targetSymbol: params.targetSymbol,
         error: err instanceof Error ? err.message : String(err),
@@ -289,7 +310,7 @@ export async function searchCandidateLiterature(params: {
     };
   }
 
-  await waitForRateLimit();
+  await waitForRateLimit(signal);
   const esummaryUrl = `${config.apis.pubmedBaseUrl}/esummary.fcgi?${buildEutilsParams({
     id: pmids.join(','),
   })}`;
@@ -297,6 +318,7 @@ export async function searchCandidateLiterature(params: {
   const summaryData = await fetchJsonWithRetry<ESummaryResponse>({
     service: 'PubMed',
     url: esummaryUrl,
+    signal,
   });
 
   const retrievedReferences: LiteratureReference[] = [];

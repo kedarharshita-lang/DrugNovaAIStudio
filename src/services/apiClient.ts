@@ -6,6 +6,7 @@
  */
 
 import type {
+  AlphaFoldStructureMetadata,
   AnalysisReport,
   AnalysisRequest,
   AnalysisStreamEvent,
@@ -48,6 +49,114 @@ export async function searchDiseasesApi(
 
   const data = (await response.json()) as { results: DiseaseSearchOption[] };
   return data.results ?? [];
+}
+
+const clientAlphaFoldCache = new Map<string, AlphaFoldStructureMetadata>();
+
+/**
+ * Fetches AlphaFold DB v6 target structure metadata on demand from DrugNova's
+ * server proxy (/api/targets/:uniprotId/alphafold), cached per UniProt ID in-memory.
+ */
+export async function fetchAlphaFoldStructureApi(
+  uniprotId: string,
+  signal?: AbortSignal
+): Promise<AlphaFoldStructureMetadata> {
+  const key = uniprotId.trim().toUpperCase();
+  const cached = clientAlphaFoldCache.get(key);
+  if (cached) {
+    return { ...cached, cached: true };
+  }
+
+  const response = await fetch(
+    `/api/targets/${encodeURIComponent(key)}/alphafold`,
+    { signal }
+  );
+
+  if (!response.ok) {
+    const errPayload = (await response.json().catch(() => null)) as {
+      error?: string;
+    } | null;
+    return {
+      available: false,
+      uniprotAccession: key,
+      entryId: null,
+      modelEntityId: null,
+      sequenceStart: null,
+      sequenceEnd: null,
+      globalMetricValue: null,
+      pdbUrl: null,
+      cifUrl: null,
+      entryUrl: `https://alphafold.ebi.ac.uk/entry/${encodeURIComponent(key)}`,
+      unavailableReason:
+        errPayload?.error ||
+        `AlphaFold DB v6 lookup unavailable (HTTP ${response.status}).`,
+    };
+  }
+
+  const data = (await response.json()) as AlphaFoldStructureMetadata;
+  clientAlphaFoldCache.set(key, data);
+  return data;
+}
+
+export interface AlphaFoldStructureFilePayload {
+  format: 'pdb' | 'cif';
+  content: string;
+  entryId: string | null;
+}
+
+const clientStructureFileCache = new Map<string, AlphaFoldStructureFilePayload>();
+
+/**
+ * Fetches verified AlphaFold PDB or mmCIF coordinate text strictly through
+ * DrugNova's allowlisted backend proxy (/api/targets/:uniprotId/alphafold/structure).
+ * Never fetches raw third-party structure URLs from the browser.
+ */
+export async function fetchAlphaFoldStructureFileApi(
+  uniprotId: string,
+  preferredFormat: 'pdb' | 'cif' = 'pdb',
+  signal?: AbortSignal
+): Promise<AlphaFoldStructureFilePayload> {
+  const key = uniprotId.trim().toUpperCase();
+  const cacheKey = `${key}:${preferredFormat}`;
+  const cached = clientStructureFileCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  const response = await fetch(
+    `/api/targets/${encodeURIComponent(key)}/alphafold/structure?format=${encodeURIComponent(
+      preferredFormat
+    )}`,
+    { signal }
+  );
+
+  if (!response.ok) {
+    const errPayload = (await response.json().catch(() => null)) as {
+      error?: string;
+    } | null;
+    throw new Error(
+      errPayload?.error ||
+        `Structure file unavailable via DrugNova proxy (HTTP ${response.status}).`
+    );
+  }
+
+  const headerFormat = response.headers.get('x-structure-format')?.toLowerCase();
+  const format: 'pdb' | 'cif' = headerFormat === 'cif' ? 'cif' : 'pdb';
+  const entryId = response.headers.get('x-structure-entry-id');
+  const content = await response.text();
+
+  if (!content.trim()) {
+    throw new Error('AlphaFold structure file returned empty coordinate data.');
+  }
+
+  const payload: AlphaFoldStructureFilePayload = { format, content, entryId };
+  // Keep client-side structure file cache bounded to 10 entries
+  if (clientStructureFileCache.size >= 10) {
+    const oldestKey = clientStructureFileCache.keys().next().value;
+    if (oldestKey) clientStructureFileCache.delete(oldestKey);
+  }
+  clientStructureFileCache.set(cacheKey, payload);
+  return payload;
 }
 
 /**

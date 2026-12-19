@@ -20,9 +20,13 @@ import type {
   CandidatePriorityTier,
   RepurposingCandidate,
 } from '../../shared/types.ts';
-import type { SavedRunSummary } from '../services/reportPersistence.ts';
+import type {
+  ExportFeedbackState,
+  SavedRunSummary,
+} from '../services/reportPersistence.ts';
 import { CandidateCard } from './CandidateCard.tsx';
 import { CandidateComparisonModal } from './CandidateComparisonModal.tsx';
+import { ExportFeedbackBanner } from './ExportFeedbackBanner.tsx';
 import { RunHistoryMenu } from './RunHistoryMenu.tsx';
 
 export type TierFilter = 'all' | CandidatePriorityTier;
@@ -31,13 +35,15 @@ const AUDIT_NOTE_PREVIEW_LENGTH = 110;
 const MAX_COMPARE_CANDIDATES = 4;
 
 function auditStatusBadgeClass(
-  status: 'ok' | 'partial' | 'unavailable'
+  status: 'ok' | 'partial' | 'skipped' | 'unavailable'
 ): string {
   switch (status) {
     case 'ok':
       return 'border-emerald-200/90 bg-emerald-50 text-emerald-800';
     case 'partial':
       return 'border-amber-200/90 bg-amber-50 text-amber-800';
+    case 'skipped':
+      return 'border-slate-200 bg-slate-100 text-slate-600';
     case 'unavailable':
       return 'border-rose-200/90 bg-rose-50 text-rose-800';
   }
@@ -317,8 +323,11 @@ export function CandidatesScreenView({
 interface ProvenanceScreenViewProps {
   report: AnalysisReport;
   history: SavedRunSummary[];
+  exportFeedback?: ExportFeedbackState | null;
   onExportJson: () => void;
   onPrintPdf: () => void;
+  onCopyExportJson?: () => void;
+  onDismissExportFeedback?: () => void;
   onSelectHistoryRun: (summary: SavedRunSummary) => void;
   onDeleteHistoryRun: (storageKey: string) => void;
   onClearHistory: () => void;
@@ -327,8 +336,11 @@ interface ProvenanceScreenViewProps {
 export function ProvenanceScreenView({
   report,
   history,
+  exportFeedback,
   onExportJson,
   onPrintPdf,
+  onCopyExportJson,
+  onDismissExportFeedback,
   onSelectHistoryRun,
   onDeleteHistoryRun,
   onClearHistory,
@@ -377,46 +389,57 @@ export function ProvenanceScreenView({
   return (
     <div id="provenance-section" className="space-y-6">
       {/* P2.3 Reproducible Export & Local Analysis History Bar */}
-      <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 sm:px-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between print-hidden">
-        <div>
-          <h2 className="font-display text-sm font-semibold text-slate-900">
-            Reproducible Research Report & Saved Run History
-          </h2>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Export the complete <span className="font-mono">drugnova.run.v2</span>{' '}
-            JSON bundle (ontology, 6D target profiles, candidate assessments,
-            sessionKG, and provenance) or print a formatted PDF summary.
-          </p>
+      <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 sm:px-6 space-y-3 print-hidden">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="font-display text-sm font-semibold text-slate-900">
+              Reproducible Research Report & Saved Run History
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Export the complete <span className="font-mono">drugnova.run.v2</span>{' '}
+              JSON bundle (<span className="font-mono">drugnova-run-v2.json</span>)
+              or print a formatted PDF summary.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <RunHistoryMenu
+              history={history}
+              activeRunId={report.runId}
+              onSelectRun={onSelectHistoryRun}
+              onDeleteRun={onDeleteHistoryRun}
+              onClearHistory={onClearHistory}
+              align="right"
+            />
+
+            <button
+              type="button"
+              onClick={onExportJson}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-300 bg-cyan-50 px-3 py-1.5 text-xs font-semibold text-[#0E7490] hover:bg-cyan-100 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Export JSON</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onPrintPdf}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0E7490] transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Print / Save PDF</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <RunHistoryMenu
-            history={history}
-            activeRunId={report.runId}
-            onSelectRun={onSelectHistoryRun}
-            onDeleteRun={onDeleteHistoryRun}
-            onClearHistory={onClearHistory}
-            align="right"
+        {exportFeedback && onCopyExportJson && onDismissExportFeedback && (
+          <ExportFeedbackBanner
+            feedback={exportFeedback}
+            onCopyJson={onCopyExportJson}
+            onDismiss={onDismissExportFeedback}
+            compact
           />
-
-          <button
-            type="button"
-            onClick={onExportJson}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-300 bg-cyan-50 px-3 py-1.5 text-xs font-semibold text-[#0E7490] hover:bg-cyan-100 transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Export JSON</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onPrintPdf}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0F172A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#0E7490] transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <Printer className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Print / Save PDF</span>
-          </button>
-        </div>
+        )}
       </div>
 
       {/* Non-fatal warnings / API partial limitation banner */}
@@ -610,7 +633,9 @@ export function ProvenanceScreenView({
                           ? 'Verified'
                           : audit.status === 'partial'
                             ? 'Partial'
-                            : 'Unavailable'}
+                            : audit.status === 'skipped'
+                              ? 'On-demand'
+                              : 'Unavailable'}
                       </span>
                     </td>
                     <td className="px-3 py-3.5 font-mono text-slate-700 tabular-nums">

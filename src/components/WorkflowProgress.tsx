@@ -22,6 +22,7 @@ import type { AgentStageProgress } from '../../shared/types.ts';
 interface WorkflowProgressProps {
   stages: AgentStageProgress[];
   isRunning: boolean;
+  isCancelled?: boolean;
   showDetails?: boolean;
   onInspectWorkflow?: () => void;
 }
@@ -47,6 +48,9 @@ function extractCompactMetric(stage: AgentStageProgress): string {
   }
   if (stage.status === 'error') {
     return duration ? `Error · ${duration}` : 'Stage failed';
+  }
+  if (stage.summary?.toLowerCase().startsWith('cancelled')) {
+    return duration ? `Cancelled · ${duration}` : 'Cancelled';
   }
 
   const summary = stage.summary || '';
@@ -133,6 +137,7 @@ const STAGE_DATA_SOURCE: Record<AgentStageProgress['stage'], string> = {
 export function WorkflowProgress({
   stages,
   isRunning,
+  isCancelled = false,
   showDetails = false,
   onInspectWorkflow,
 }: WorkflowProgressProps) {
@@ -146,14 +151,23 @@ export function WorkflowProgress({
     >
       <div>
         <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="font-display text-sm font-semibold text-slate-700">
-            Sequential 4-Stage Pipeline
-          </h2>
+          <div className="flex items-center gap-2">
+            <h2 className="font-display text-sm font-semibold text-slate-700">
+              Sequential 4-Stage Pipeline
+            </h2>
+            {isCancelled && !isRunning && (
+              <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                Cancelled
+              </span>
+            )}
+          </div>
           <div className="flex items-center gap-3 text-xs text-slate-500">
             <span>
               {isRunning
                 ? 'Executing live queries across Open Targets, ChEMBL, PubMed, and Gemini'
-                : 'Live sequential execution across Open Targets, ChEMBL, PubMed, and Gemini'}
+                : isCancelled
+                  ? 'Run stopped by user — in-flight queries aborted'
+                  : 'Live sequential execution across Open Targets, ChEMBL, PubMed, and Gemini'}
             </span>
             {onInspectWorkflow && (
               <button
@@ -172,6 +186,10 @@ export function WorkflowProgress({
           <ol className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4 lg:gap-0">
             {orderedStages.map((stage, index) => {
               const styles = getStatusStyles(stage.status);
+              const isStageCancelled =
+                stage.status === 'warning' &&
+                stage.summary?.toLowerCase().startsWith('cancelled');
+              const statusLabel = isStageCancelled ? 'Cancelled' : styles.label;
               const isLast = index === orderedStages.length - 1;
               const compactMetric = extractCompactMetric(stage);
               const stepNum = `0${stage.order}`;
@@ -213,7 +231,7 @@ export function WorkflowProgress({
                       <span
                         className={`text-xs font-semibold ${styles.statusTextClass}`}
                       >
-                        {styles.label}
+                        {statusLabel}
                       </span>
                     </div>
 
@@ -262,6 +280,10 @@ export function WorkflowProgress({
           <ol className="divide-y divide-slate-100">
             {orderedStages.map((stage) => {
               const styles = getStatusStyles(stage.status);
+              const isStageCancelled =
+                stage.status === 'warning' &&
+                stage.summary?.toLowerCase().startsWith('cancelled');
+              const statusLabel = isStageCancelled ? 'Cancelled' : styles.label;
               const duration = formatDuration(stage.durationMs);
 
               return (
@@ -280,7 +302,7 @@ export function WorkflowProgress({
                       <span
                         className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${styles.chipClass}`}
                       >
-                        {styles.label}
+                        {statusLabel}
                       </span>
                     </div>
                     <p className="text-xs leading-relaxed text-slate-700">

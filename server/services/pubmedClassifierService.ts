@@ -16,6 +16,11 @@
 import { GoogleGenAI } from '@google/genai';
 import { config } from '../config.ts';
 import { logger } from '../logger.ts';
+import {
+  isAbortError,
+  RequestAbortedError,
+  throwIfAborted,
+} from './httpClient.ts';
 import type {
   ClassifiedPubMedRecord,
   DiseaseProfile,
@@ -307,7 +312,9 @@ export function classifyPubMedRecordDeterministically(
 export async function classifyPubMedRecords(params: {
   disease: DiseaseProfile;
   items: PubMedClassificationItem[];
+  signal?: AbortSignal;
 }): Promise<PubMedClassificationBatchResult> {
+  throwIfAborted(params.signal);
   const recordsByKey = new Map<string, ClassifiedPubMedRecord>();
   let geminiClassifiedCount = 0;
   let fallbackClassifiedCount = 0;
@@ -407,7 +414,7 @@ export async function classifyPubMedRecords(params: {
       missingAbstractFallbackCount: withoutAbstracts.length,
     });
 
-    const interaction = await ai.interactions.create({
+    const interactionPromise = ai.interactions.create({
       model: config.gemini.classifierModel,
       input: `Classify these ${withAbstracts.length} retrieved PubMed records for ${params.disease.resolvedName} (${params.disease.primaryId}):\n\n${JSON.stringify(
         payload
@@ -423,6 +430,29 @@ export async function classifyPubMedRecords(params: {
       },
       store: false,
     });
+
+    const interaction = await (params.signal
+      ? new Promise<Awaited<typeof interactionPromise>>((resolve, reject) => {
+          const onAbort = () => reject(new RequestAbortedError());
+          if (params.signal!.aborted) {
+            onAbort();
+            return;
+          }
+          params.signal!.addEventListener('abort', onAbort, { once: true });
+          interactionPromise.then(
+            (res) => {
+              params.signal!.removeEventListener('abort', onAbort);
+              resolve(res);
+            },
+            (err) => {
+              params.signal!.removeEventListener('abort', onAbort);
+              reject(err);
+            }
+          );
+        })
+      : interactionPromise);
+
+    throwIfAborted(params.signal);
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
@@ -505,6 +535,9 @@ export async function classifyPubMedRecords(params: {
       classifierModelUsed: config.gemini.classifierModel,
     };
   } catch (err) {
+    if (isAbortError(err) || params.signal?.aborted) {
+      throw err;
+    }
     const errMessage = err instanceof Error ? err.message : String(err);
     logger.warn(
       'pubmedClassifierService',

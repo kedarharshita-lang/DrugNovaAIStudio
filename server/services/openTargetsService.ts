@@ -9,7 +9,12 @@
 
 import { config } from '../config.ts';
 import { logger } from '../logger.ts';
-import { ExternalApiError, fetchJsonWithRetry } from './httpClient.ts';
+import {
+  ExternalApiError,
+  fetchJsonWithRetry,
+  isAbortError,
+  throwIfAborted,
+} from './httpClient.ts';
 import {
   buildTargetEvidenceProfile,
   formatDatasourceLabel,
@@ -113,7 +118,8 @@ interface RawDiseaseNode {
 
 async function runOpenTargetsQuery<T>(
   query: string,
-  variables: Record<string, unknown>
+  variables: Record<string, unknown>,
+  signal?: AbortSignal
 ): Promise<T> {
   const response = await fetchJsonWithRetry<OpenTargetsGraphQLResponse<T>>({
     service: 'Open Targets',
@@ -121,6 +127,7 @@ async function runOpenTargetsQuery<T>(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ query, variables }),
+    signal,
   });
 
   if (response.errors && response.errors.length > 0) {
@@ -144,7 +151,11 @@ export function isValidDiseaseOntologyId(id: string): boolean {
 /**
  * Searches Open Targets for disease ontology entries matching a free-text query.
  */
-export async function searchDiseases(queryText: string, limit = 8): Promise<DiseaseSearchOption[]> {
+export async function searchDiseases(
+  queryText: string,
+  limit = 8,
+  signal?: AbortSignal
+): Promise<DiseaseSearchOption[]> {
   const trimmed = queryText.trim();
   if (trimmed.length < 2) return [];
 
@@ -163,7 +174,7 @@ export async function searchDiseases(queryText: string, limit = 8): Promise<Dise
 
   const data = await runOpenTargetsQuery<{
     search: { hits: RawSearchHit[] };
-  }>(graphql, { q: trimmed, size: Math.min(Math.max(limit, 1), 15) });
+  }>(graphql, { q: trimmed, size: Math.min(Math.max(limit, 1), 15) }, signal);
 
   return (data.search?.hits ?? [])
     .filter((hit) => hit.entity === 'disease' && Boolean(hit.id))
@@ -175,7 +186,10 @@ export async function searchDiseases(queryText: string, limit = 8): Promise<Dise
     }));
 }
 
-async function fetchDiseaseSummary(efoId: string): Promise<RawDiseaseSummary | null> {
+async function fetchDiseaseSummary(
+  efoId: string,
+  signal?: AbortSignal
+): Promise<RawDiseaseSummary | null> {
   const graphql = `
     query DiseaseSummary($efoId: String!) {
       disease(efoId: $efoId) {
@@ -190,9 +204,11 @@ async function fetchDiseaseSummary(efoId: string): Promise<RawDiseaseSummary | n
     }
   `;
 
-  const data = await runOpenTargetsQuery<{ disease: RawDiseaseSummary | null }>(graphql, {
-    efoId,
-  });
+  const data = await runOpenTargetsQuery<{ disease: RawDiseaseSummary | null }>(
+    graphql,
+    { efoId },
+    signal
+  );
 
   return data.disease ?? null;
 }
@@ -200,7 +216,8 @@ async function fetchDiseaseSummary(efoId: string): Promise<RawDiseaseSummary | n
 async function fetchDiseasePage(
   efoId: string,
   pageIndex: number,
-  pageSize: number
+  pageSize: number,
+  signal?: AbortSignal
 ): Promise<RawDiseaseNode | null> {
   const graphql = `
     query DiseaseTargets($efoId: String!, $index: Int!, $size: Int!) {
@@ -251,11 +268,15 @@ async function fetchDiseasePage(
     }
   `;
 
-  const data = await runOpenTargetsQuery<{ disease: RawDiseaseNode | null }>(graphql, {
-    efoId,
-    index: pageIndex,
-    size: pageSize,
-  });
+  const data = await runOpenTargetsQuery<{ disease: RawDiseaseNode | null }>(
+    graphql,
+    {
+      efoId,
+      index: pageIndex,
+      size: pageSize,
+    },
+    signal
+  );
 
   return data.disease ?? null;
 }
@@ -450,7 +471,10 @@ export async function fetchDiseaseAndTargets(params: {
   efoId?: string;
   mondoId?: string;
   maxTargets: number;
+  signal?: AbortSignal;
 }): Promise<OpenTargetsDiseaseResult> {
+  const { signal } = params;
+  throwIfAborted(signal);
   const warnings: string[] = [];
   const explicitIds: string[] = [];
 
@@ -469,8 +493,11 @@ export async function fetchDiseaseAndTargets(params: {
   // and single-ID requests discover both MONDO and EFO cross-referenced terms.
   let searchHits: DiseaseSearchOption[] = [];
   try {
-    searchHits = await searchDiseases(params.diseaseName, 6);
+    searchHits = await searchDiseases(params.diseaseName, 6, signal);
   } catch (err) {
+    if (isAbortError(err) || signal?.aborted) {
+      throw err;
+    }
     logger.warn('openTargetsService', 'Open Targets disease search lookup failed', {
       diseaseName: params.diseaseName,
       error: err instanceof Error ? err.message : String(err),
@@ -498,11 +525,12 @@ export async function fetchDiseaseAndTargets(params: {
   }
 
   // Fetch lightweight ontology summaries + association counts in parallel
+  throwIfAborted(signal);
   const explicitSet = new Set(explicitIds);
   const summaryResults = await Promise.all(
     candidateIds.map(async (id): Promise<ResolvedCandidateSummary | null> => {
       try {
-        const node = await fetchDiseaseSummary(id);
+        const node = await fetchDiseaseSummary(id, signal);
         if (!node) return null;
         return {
           node,
@@ -512,6 +540,9 @@ export async function fetchDiseaseAndTargets(params: {
           lexicalMatch: hasLexicalOverlap(params.diseaseName, node.name),
         };
       } catch (err) {
+        if (isAbortError(err) || signal?.aborted) {
+          throw err;
+        }
         logger.warn('openTargetsService', 'Failed fetching candidate disease summary', {
           id,
           error: err instanceof Error ? err.message : String(err),
@@ -540,7 +571,7 @@ export async function fetchDiseaseAndTargets(params: {
     );
     if (extraXRef) {
       try {
-        const xrefNode = await fetchDiseaseSummary(extraXRef);
+        const xrefNode = await fetchDiseaseSummary(extraXRef, signal);
         if (xrefNode) {
           resolvedCandidates.push({
             node: xrefNode,
@@ -550,7 +581,10 @@ export async function fetchDiseaseAndTargets(params: {
             lexicalMatch: hasLexicalOverlap(params.diseaseName, xrefNode.name),
           });
         }
-      } catch {
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) {
+          throw err;
+        }
         // Non-fatal: dbXRef may not exist as a standalone Open Targets disease entity
       }
     }
@@ -569,8 +603,14 @@ export async function fetchDiseaseAndTargets(params: {
   );
 
   // Fetch full target rows only for the selected primary ontology ID
+  throwIfAborted(signal);
   const firstPageSize = Math.min(25, Math.max(params.maxTargets * 2, 15));
-  const chosenDisease = await fetchDiseasePage(primary.node.id, 0, firstPageSize);
+  const chosenDisease = await fetchDiseasePage(
+    primary.node.id,
+    0,
+    firstPageSize,
+    signal
+  );
   if (!chosenDisease) {
     throw new ExternalApiError(
       'Open Targets',
@@ -589,7 +629,13 @@ export async function fetchDiseaseAndTargets(params: {
     collectedRows.length < Math.min(totalCount, params.maxTargets) &&
     pageIndex < 3
   ) {
-    const nextPage = await fetchDiseasePage(chosenDisease.id, pageIndex, pageSize);
+    throwIfAborted(signal);
+    const nextPage = await fetchDiseasePage(
+      chosenDisease.id,
+      pageIndex,
+      pageSize,
+      signal
+    );
     const nextRows = nextPage?.associatedTargets?.rows ?? [];
     if (nextRows.length === 0) break;
     collectedRows.push(...nextRows);

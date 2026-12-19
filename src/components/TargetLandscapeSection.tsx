@@ -8,20 +8,25 @@
  * never collapsed into an arbitrary composite score.
  */
 
-import { useState } from 'react';
-import { ChevronDown, ChevronUp, ExternalLink, X } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Box, ChevronDown, ChevronUp, ExternalLink, Sparkles, X } from 'lucide-react';
 import type {
+  AlphaFoldStructureMetadata,
   BiologicalTarget,
   DiseaseProfile,
+  ReactomeEnrichmentSummary,
   TargetEvidenceDimension,
   TargetEvidenceDimensionState,
 } from '../../shared/types.ts';
+import { AlphaFoldCard } from './AlphaFoldCard.tsx';
 
 interface TargetLandscapeSectionProps {
   disease: DiseaseProfile;
   targets: BiologicalTarget[];
+  reactomeEnrichment?: ReactomeEnrichmentSummary;
   highlightedTargetEnsg?: string | null;
   onClearHighlight?: () => void;
+  onAlphaFoldAudit?: (meta: AlphaFoldStructureMetadata, durationMs: number) => void;
 }
 
 type DimensionKey = keyof BiologicalTarget['evidenceProfile'];
@@ -152,17 +157,29 @@ function DimensionCell({
   );
 }
 
+function formatSciStat(val: number | null): string {
+  if (val === null) return 'N/A';
+  if (val === 0) return '0';
+  if (val < 0.001) return val.toExponential(1);
+  return val.toFixed(3);
+}
+
 function TargetProfileCard({
   target,
+  enrichedStIds,
   isHighlighted,
   onClearHighlight,
+  onAlphaFoldAudit,
 }: {
   target: BiologicalTarget;
+  enrichedStIds: Set<string>;
   isHighlighted: boolean;
   onClearHighlight?: () => void;
+  onAlphaFoldAudit?: (meta: AlphaFoldStructureMetadata, durationMs: number) => void;
 }) {
   const [pathwaysExpanded, setPathwaysExpanded] = useState(false);
   const [tractabilityExpanded, setTractabilityExpanded] = useState(false);
+  const [showAlphaFold, setShowAlphaFold] = useState(false);
 
   const visiblePathways = pathwaysExpanded
     ? target.pathways
@@ -258,7 +275,36 @@ function TargetProfileCard({
             )}
           </div>
         </div>
+
+        {target.uniprotId && (
+          <button
+            type="button"
+            onClick={() => setShowAlphaFold((prev) => !prev)}
+            aria-expanded={showAlphaFold}
+            className={`inline-flex items-center gap-1.5 self-start rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer print-hidden ${
+              showAlphaFold
+                ? 'border-cyan-300 bg-cyan-50 text-[#0E7490]'
+                : 'border-slate-200 bg-white text-slate-700 hover:border-cyan-300 hover:text-[#0E7490]'
+            }`}
+          >
+            <Box className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>
+              {showAlphaFold ? 'Hide AlphaFold (v6)' : 'AlphaFold Structure (v6)'}
+            </span>
+          </button>
+        )}
       </div>
+
+      {/* On-Demand AlphaFold DB v6 Structure Panel */}
+      {showAlphaFold && target.uniprotId && (
+        <div className="border-b border-slate-200 bg-slate-50/40 px-5 py-3.5 sm:px-6">
+          <AlphaFoldCard
+            uniprotId={target.uniprotId}
+            targetSymbol={target.approvedSymbol}
+            onAuditUpdate={onAlphaFoldAudit}
+          />
+        </div>
+      )}
 
       {/* Six Independent Target Evidence Dimensions */}
       <div className="grid grid-cols-1 gap-px bg-slate-200/80 sm:grid-cols-2 lg:grid-cols-3">
@@ -285,13 +331,25 @@ function TargetProfileCard({
             <>
               {visiblePathways.map((pathway) => {
                 const fullLabel = `${pathway.pathwayName} (${pathway.topLevelTerm})`;
+                const isEnriched = enrichedStIds.has(pathway.pathwayId);
                 return (
-                  <span
+                  <a
                     key={`${pathway.pathwayId}-${pathway.pathwayName}`}
-                    title={fullLabel}
-                    className={`inline-flex items-center rounded-md border border-cyan-200/80 bg-cyan-50/60 px-2 py-0.5 text-[11px] text-slate-700 ${
-                      pathwaysExpanded ? '' : 'max-w-[240px] truncate'
-                    }`}
+                    href={`https://reactome.org/content/detail/${encodeURIComponent(
+                      pathway.pathwayId
+                    )}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={
+                      isEnriched
+                        ? `${fullLabel} — Enriched in Reactome AnalysisService`
+                        : fullLabel
+                    }
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                      isEnriched
+                        ? 'border-emerald-300 bg-emerald-50/80 text-emerald-950 font-medium hover:bg-emerald-100/70'
+                        : 'border-cyan-200/80 bg-cyan-50/60 text-slate-700 hover:border-cyan-300'
+                    } ${pathwaysExpanded ? '' : 'max-w-[260px] truncate'}`}
                   >
                     <span className={pathwaysExpanded ? '' : 'truncate'}>
                       {pathway.pathwayName}
@@ -302,7 +360,12 @@ function TargetProfileCard({
                         </span>
                       ) : null}
                     </span>
-                  </span>
+                    {isEnriched && (
+                      <span className="rounded bg-emerald-600/15 px-1 py-0.25 text-[9.5px] font-semibold text-emerald-800 shrink-0">
+                        Enriched
+                      </span>
+                    )}
+                  </a>
                 );
               })}
 
@@ -392,9 +455,19 @@ function TargetProfileCard({
 export function TargetLandscapeSection({
   disease,
   targets,
+  reactomeEnrichment,
   highlightedTargetEnsg,
   onClearHighlight,
+  onAlphaFoldAudit,
 }: TargetLandscapeSectionProps) {
+  const enrichedStIds = useMemo(
+    () =>
+      new Set<string>(
+        (reactomeEnrichment?.pathways ?? []).map((p) => p.stId)
+      ),
+    [reactomeEnrichment]
+  );
+
   if (targets.length === 0) {
     return (
       <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
@@ -434,14 +507,112 @@ export function TargetLandscapeSection({
         </a>
       </div>
 
+      {/* Compact Enriched Pathways (Reactome AnalysisService) */}
+      {reactomeEnrichment && (
+        <div className="rounded-xl border border-cyan-200/80 bg-white overflow-hidden">
+          <div className="border-b border-cyan-100 bg-gradient-to-r from-cyan-50/80 via-sky-50/40 to-white px-5 py-3.5 sm:px-6 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Sparkles
+                className="h-4 w-4 text-[#0E7490] shrink-0"
+                aria-hidden="true"
+              />
+              <div>
+                <h4 className="font-display text-sm font-semibold text-[#0F172A]">
+                  Enriched Pathways (Reactome)
+                </h4>
+                <p className="text-[11px] text-slate-500">
+                  Over-representation projection across{' '}
+                  <span className="font-mono font-medium text-slate-700">
+                    {reactomeEnrichment.submittedIdentifiersCount}
+                  </span>{' '}
+                  top targets via Reactome AnalysisService
+                </p>
+              </div>
+            </div>
+
+            {reactomeEnrichment.status === 'unavailable' ? (
+              <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-600">
+                Unavailable
+              </span>
+            ) : (
+              <span className="font-mono text-[11px] font-semibold text-[#0E7490] tabular-nums">
+                Top {reactomeEnrichment.pathways.length} pathways
+              </span>
+            )}
+          </div>
+
+          <div className="px-5 py-3.5 sm:px-6">
+            {reactomeEnrichment.status === 'unavailable' ? (
+              <p className="text-xs text-slate-500">
+                {reactomeEnrichment.note ||
+                  'Reactome AnalysisService was temporarily unavailable for this run.'}
+              </p>
+            ) : reactomeEnrichment.pathways.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                No statistically enriched Reactome pathways returned for the
+                submitted target list.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                {reactomeEnrichment.pathways.map((pathway) => {
+                  const significantFdr =
+                    pathway.fdr !== null && pathway.fdr <= 0.05;
+                  return (
+                    <a
+                      key={pathway.stId}
+                      href={pathway.reactomeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="group flex items-start justify-between gap-3 rounded-lg border border-slate-200/90 bg-slate-50/40 px-3 py-2 text-xs transition-colors hover:border-cyan-300 hover:bg-cyan-50/30"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-medium text-slate-900 group-hover:text-[#0E7490] truncate">
+                            {pathway.name}
+                          </span>
+                          <ExternalLink
+                            className="h-3 w-3 text-slate-400 group-hover:text-[#0E7490] shrink-0"
+                            aria-hidden="true"
+                          />
+                        </div>
+                        <p className="font-mono text-[10.5px] text-slate-500 tabular-nums">
+                          {pathway.stId} · Hits {pathway.found}/{pathway.total}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-col items-end gap-1 shrink-0 font-mono text-[10px] tabular-nums">
+                        <span
+                          className={`rounded-full border px-2 py-0.5 font-semibold ${
+                            significantFdr
+                              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                              : 'border-amber-200 bg-amber-50 text-amber-800'
+                          }`}
+                        >
+                          FDR {formatSciStat(pathway.fdr)}
+                        </span>
+                        <span className="text-slate-500">
+                          p={formatSciStat(pathway.pValue)}
+                        </span>
+                      </div>
+                    </a>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Target Evidence Profile Cards */}
       <div className="space-y-4">
         {targets.map((target) => (
           <TargetProfileCard
             key={target.ensemblId}
             target={target}
+            enrichedStIds={enrichedStIds}
             isHighlighted={highlightedTargetEnsg === target.ensemblId}
             onClearHighlight={onClearHighlight}
+            onAlphaFoldAudit={onAlphaFoldAudit}
           />
         ))}
       </div>

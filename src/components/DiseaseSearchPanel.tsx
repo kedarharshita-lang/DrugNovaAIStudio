@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { Loader2, Play, RotateCcw, Search } from 'lucide-react';
+import { Loader2, Play, RotateCcw, Search, Square } from 'lucide-react';
 import {
   searchDiseasesApi,
   type DiseasePresetOption,
@@ -34,6 +34,7 @@ interface DiseaseSearchPanelProps {
   onChangeMaxTargets: (count: number) => void;
   onChangeMaxCandidates: (count: number) => void;
   onRunAnalysis: () => void;
+  onStopAnalysis: () => void;
   onResetDefault: () => void;
 }
 
@@ -51,6 +52,7 @@ export function DiseaseSearchPanel({
   onChangeMaxTargets,
   onChangeMaxCandidates,
   onRunAnalysis,
+  onStopAnalysis,
   onResetDefault,
 }: DiseaseSearchPanelProps) {
   const [suggestions, setSuggestions] = useState<DiseaseSearchOption[]>([]);
@@ -364,29 +366,31 @@ export function DiseaseSearchPanel({
                   <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Reset</span>
                 </button>
-                <button
-                  type="submit"
-                  disabled={isRunning || diseaseName.trim().length < 2}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#082F49] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#0E7490] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {isRunning ? (
-                    <>
-                      <Loader2
-                        className="h-4 w-4 animate-spin"
-                        aria-hidden="true"
-                      />
-                      <span>Running Multi-Agent Analysis...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Play
-                        className="h-3.5 w-3.5 fill-current text-amber-400"
-                        aria-hidden="true"
-                      />
-                      <span>Run Multi-Agent Analysis</span>
-                    </>
-                  )}
-                </button>
+                {isRunning ? (
+                  <button
+                    type="button"
+                    onClick={onStopAnalysis}
+                    className="inline-flex items-center gap-2 rounded-lg bg-rose-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-rose-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Square
+                      className="h-3.5 w-3.5 fill-current"
+                      aria-hidden="true"
+                    />
+                    <span>Stop Analysis</span>
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={diseaseName.trim().length < 2}
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#082F49] px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#0E7490] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Play
+                      className="h-3.5 w-3.5 fill-current text-amber-400"
+                      aria-hidden="true"
+                    />
+                    <span>Run Multi-Agent Analysis</span>
+                  </button>
+                )}
               </div>
             </div>
           </form>
