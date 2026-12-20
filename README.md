@@ -1,316 +1,68 @@
 # DrugNova
-### AI-Assisted Disease-to-Drug Repurposing Research Platform
 
-DrugNova is an AI-assisted drug repurposing research platform that investigates potential therapeutic opportunities by connecting **disease biology, molecular targets, existing drugs, and published scientific literature**.
+**A disease-agnostic, evidence-grounded translational drug repurposing workbench connecting seven live, zero-auth biomedical APIs into a single traceable workflow.**
 
-Instead of treating drug repurposing as a simple disease–drug search, DrugNova follows a structured, evidence-driven workflow:
-
-**Disease → Biological Targets → Existing Drugs → Literature Evidence → Repurposing Assessment**
-
-It combines live biomedical data from [Open Targets](https://platform.opentargets.org/), [ChEMBL](https://www.ebi.ac.uk/chembl/), and [PubMed](https://pubmed.ncbi.nlm.nih.gov/) with evidence-grounded interpretation using Google's Gemini models.
-
-The goal is to make early-stage drug repurposing research more transparent, traceable, and reproducible.
+Rather than asking an LLM to brainstorm drugs and invent opaque confidence scores, DrugNova separates **deterministic biomedical retrieval** from **AI synthesis**. It executes a structured 4-stage pipeline across **Open Targets, Reactome, AlphaFold DB v6, ChEMBL, PubMed, and ClinicalTrials.gov v2**, verifies every cited identifier (`ENSG`, `CHEMBL`, `PMID`, `NCT`) against retrieved payloads, and compiles each run into an interactive, reproducible **Session Knowledge Graph**.
 
 ---
 
-## Why DrugNova?
+## Key Scientific & Engineering Highlights
 
-Drug repurposing can reduce the time and cost associated with discovering new therapeutic applications for existing compounds. However, identifying a plausible candidate requires connecting several different types of evidence:
-
-- Is the biological target associated with the disease?
-- Is there an established drug–target relationship?
-- Has the drug been investigated in the disease before?
-- Does published literature support the proposed relationship?
-- What evidence is still missing, and what limitations should be considered?
-
-These questions are often investigated across disconnected databases and publications.
-
-DrugNova brings these evidence layers into a single workflow, helping researchers move from a disease-level query to an organized, explainable set of repurposing hypotheses.
-
-## How It Works
-
-DrugNova uses a sequential, four-stage workflow coordinated by a Program Lead Agent. Each stage retrieves or evaluates specific evidence before the next stage proceeds.
-
-### 1. Disease Intelligence — Open Targets
-
-The workflow begins with a disease query.
-
-- Resolves disease terminology using ontology identifiers, including MONDO and EFO.
-- Cross-references related ontology entries.
-- Retrieves associated biological targets.
-- Collects target association evidence, pathways, subcellular locations, and tractability information.
-
-This establishes the biological context for the investigation.
-
-### 2. Drug–Target Mapping — ChEMBL
-
-The identified targets are mapped to existing drugs and compounds using ChEMBL.
-
-- Resolves target identifiers using UniProt accessions.
-- Retrieves curated drug–target mechanisms.
-- Collects molecule information and available clinical indications.
-- Preserves multiple target and mechanism relationships for individual compounds.
-
-This stage identifies compounds with known pharmacological relationships to the disease-associated targets.
-
-### 3. Literature Investigation — PubMed
-
-DrugNova investigates the scientific literature surrounding the disease and retrieved compounds.
-
-- Retrieves relevant PubMed records and publication metadata.
-- Fetches available abstracts and publication types.
-- Classifies literature by disease relevance and evidence category.
-- Separates direct disease-related findings from unrelated, indirect, or safety-focused publications.
-- Identifies existing clinical precedent and potential safety concerns.
-
-A raw PubMed search-hit count is not treated as proof of therapeutic efficacy.
-
-### 4. Evidence Synthesis — Gemini
-
-Gemini interprets the collected evidence and generates a structured research synthesis.
-
-The synthesis includes:
-
-- Summary claims linked to retrieved evidence.
-- Contradictory or conflicting evidence.
-- Missing evidence and research gaps.
-- Suggested directions for further investigation.
-
-A citation-validation layer checks generated biomedical identifiers against the retrieved dataset before the synthesis is presented.
+* **Ontology Resolution:** Cross-references `MONDO` and `EFO` disease identifiers (e.g., selecting `MONDO_0011382` with 1,643 disease–target associations over `EFO_0700066` with 18 direct targets) so downstream discovery isn't starved.
+* **6-Dimension Target Evidence Profiles:** Displays independent evidence dimensions (genetic association, somatic mutations, known drugs, pathways, literature, animal models) without collapsing them into arbitrary composite scores.
+* **Multi-Edge Polypharmacology & Honest Terminology:** Preserves all `DrugTargetEdge[]` relationships from ChEMBL so drugs never lose secondary targets, and distinguishes curated mechanism-of-action annotations from direct binding assays.
+* **Live Clinical Trials (ClinicalTrials.gov API v2):** Surfaces `NCT` study counts, phases, and recruitment statuses (`RECRUITING`, `COMPLETED`, `TERMINATED`, `WITHDRAWN`) on candidate cards, in the comparison matrix, and as `IN_TRIAL_FOR` graph edges.
+* **AlphaFold DB v6 & Lazy 3Dmol.js Structure Preview:** Fetches current v6 metadata (`entryId`, `sequenceStart–sequenceEnd`, mean pLDDT `globalMetricValue`, and verified `https://*.ebi.ac.uk` CIF/PDB downloads) with a collapsed-by-default **3D View (Apo)** toggle explicitly labeled *"Predicted apo structure (no docked ligand/binding pose)"*.
+* **2D Compound Structure Toggle:** Collapsed-by-default on-demand **2D Structure** preview proxying ChEMBL SVG depictions for small molecules, with graceful fallbacks for biologics, antibodies, and gene therapies.
+* **Reactome Pathway Enrichment:** Submits run target lists to Reactome's `AnalysisService` to highlight statistically enriched pathways (`found/total`, `pValue`, `FDR`) and tag matching nodes in the network.
+* **PubMed Evidence Classification:** Separates direct disease-relevant publications from related-condition literature, adverse-event reports, and background noise.
+* **Citation Post-Validation Guard:** Verifies every `ENSG`, `CHEMBL`, `PMID`, and `NCT` ID in Gemini's structured synthesis against the retrieved run payload and strips ungrounded IDs before rendering.
+* **In-Memory Session Knowledge Graph:** Explorable `Disease → Target → Pathway → Drug → Publication → Trial → SafetyFlag` network with zero external graph database overhead.
+* **Cancellable Runs & Reproducibility:** End-to-end **Stop Analysis** cancellation (`AbortController` + monotonic run IDs), instant `localStorage` run history, side-by-side Candidate Comparison (2–4 drugs), printable PDF reports, and versioned JSON exports (`drugnova.run.v2`).
 
 ---
 
-## Scientific Evidence Framework
+## Architecture: Sequential 4-Stage Pipeline
 
-DrugNova is designed around a central principle: **a drug–target interaction is not the same as evidence that a drug treats a particular disease.**
+1. **Stage 01 — Program Lead:** Normalizes the disease query, resolves disease ontology (`MONDO` / `EFO`), and initializes run provenance.
+2. **Stage 02 — Biology:** Queries **Open Targets Platform GraphQL** for associated targets and 6-dimension target evidence profiles, enriched with **Reactome** pathway over-representation and on-demand **AlphaFold DB v6** structures.
+3. **Stage 03 — Repurposing:** Queries **ChEMBL REST API** (`CC BY-SA 3.0`, zero API key) for approved drugs, clinical candidates, mechanisms of action, and regulatory safety flags (Black Box / withdrawn), paired with on-demand **2D structure** previews.
+4. **Stage 04 — Evidence Critic:** Retrieves **PubMed E-utilities** abstracts and **ClinicalTrials.gov API v2** studies, computes deterministic 4-tier candidate prioritization, and runs schema-bound **Gemini synthesis** across four tabs (*Summary, Contradictions, Gaps, Next Steps*) with citation post-validation.
 
-The platform keeps three evidence layers distinct:
-
-| Evidence layer | What it establishes |
-|---|---|
-| Drug–Target Relationship | Whether a compound has a documented pharmacological relationship with a molecular target. |
-| Target–Disease Association | Whether a biological target is associated with the disease. |
-| Disease-Specific Literature | Whether published research provides evidence of the drug being investigated in the disease context. |
-
-### Target Evidence Profiles
-
-Rather than combining different biological evidence types into an arbitrary numerical score, DrugNova presents six independent target evidence dimensions:
-
-1. Genetic Evidence
-2. Molecular Evidence
-3. Pathway Relevance
-4. Clinical Precedent
-5. Tractability
-6. Evidence Diversity
-
-Each dimension is represented using categorical evidence states and an explanation grounded in retrieved data.
-
-### Candidate Assessment
-
-Drug candidates are evaluated using a deterministic, rule-based assessment before Gemini generates its interpretation.
-
-Candidates are classified into four research-priority tiers:
-
-- **Existing Treatment:** Evidence of established use in the disease.
-- **Previously Investigated:** Existing disease-specific investigation or clinical precedent.
-- **Mechanistic Repurposing Hypothesis:** A documented drug–target relationship with relevant disease biology, but without sufficient disease-specific therapeutic evidence.
-- **Exploratory Preclinical:** An early-stage or exploratory connection requiring further investigation.
-
-The assessment also considers evidence availability, indirect mechanisms, withdrawn compounds, and relevant safety flags.
-
-These classifications are research-prioritization categories, not clinical recommendations.
+For complete architectural specifications, data contracts, and API schemas, see [`Design.md`](./Design.md).
 
 ---
 
-## System Architecture
+## Six Dedicated Views
 
-DrugNova uses a React frontend and a TypeScript/Express backend.
-
-```text
-                         USER
-                           |
-                           v
-                  React Frontend
-                           |
-                           v
-                  Express API Server
-                           |
-                           v
-                 Program Lead Agent
-                           |
-             +-------------+-------------+
-             |             |             |
-             v             v             v
-       Biology Agent  Repurposing Agent  Evidence Critic
-             |             |             |
-             v             v             v
-        Open Targets    ChEMBL          PubMed
-             |             |             |
-             +-------------+-------------+
-                           |
-                           v
-                  Evidence Compilation
-                           |
-                           v
-                  Gemini AI Synthesis
-                           |
-                           v
-                Citation Validation Layer
-                           |
-                           v
-                 Structured Research Report
-                           |
-                           v
-                    React Dashboard
-```
-
-The workflow executes sequentially rather than relying on uncontrolled autonomous agent loops. Progress and stage updates are streamed to the frontend using Server-Sent Events (SSE).
-
-### Technology Stack
-
-| Component | Technology |
-|---|---|
-| Frontend | React 19, TypeScript |
-| Build Tool | Vite |
-| Styling | Tailwind CSS |
-| Backend | Node.js, Express, TypeScript |
-| AI Orchestration and Synthesis | Google Gemini via `@google/genai` |
-| Disease and Target Intelligence | Open Targets Platform |
-| Drug and Mechanism Data | ChEMBL REST API |
-| Scientific Literature | NCBI PubMed E-utilities |
-| Data Representation | TypeScript interfaces and session knowledge graph |
-| Persistence | Browser localStorage and JSON export |
+1. **Workspace:** Disease setup, hero launcher, and instant `localStorage` **History** switcher.
+2. **Workflow:** Connected 4-stage execution stepper and 4-tabbed, citation-validated Gemini synthesis.
+3. **Candidates:** Filterable 4-tier cards, 5-row Evidence Availability Checklist, `Trials: X` badges, 2D structure toggle, and a sticky **Side-by-Side Compare** matrix (2–4 drugs).
+4. **Targets & Pathways:** 6-dimension target profiles, on-demand AlphaFold DB v6 cards, and Reactome enrichment badges.
+5. **Network (Session KG):** Interactive typed graph with `Safety Flags` / `Pathways` toggles and a click-to-inspect drawer.
+6. **Provenance:** Ontology resolution audit, API status logs for all seven sources, **Print / Save PDF**, and **`drugnova.run.v2` JSON export** (with copy fallback).
 
 ---
 
-## Key Features
+## Reference Runs (Disease-Agnostic)
 
-- **Ontology-aware disease resolution:** Cross-references disease terminology using MONDO and EFO identifiers.
-- **Biological target exploration:** Retrieves disease-associated targets, pathways, and supporting evidence.
-- **Drug–target relationship mapping:** Identifies existing compounds and their documented mechanisms.
-- **Literature classification:** Distinguishes disease-relevant publications from unrelated or safety-focused records.
-- **Evidence-based candidate assessment:** Uses transparent rules rather than opaque composite repurposing scores.
-- **AI-assisted research synthesis:** Uses Gemini to interpret retrieved evidence and identify research gaps.
-- **Citation validation:** Checks generated biomedical identifiers against retrieved records.
-- **Interactive evidence network:** Represents relationships between diseases, targets, drugs, and literature in a session knowledge graph.
-- **Candidate comparison:** Supports side-by-side comparison of multiple drug candidates.
-- **Run history:** Saves completed analyses locally for later review.
-- **Exportable research reports:** Supports structured JSON export for reproducibility and downstream analysis.
+* **Sickle Cell Anemia (`MONDO_0011382`)** — Rare genetic disease benchmark highlighting ontology resolution, tiering (*Existing Treatment* vs. *Repurposing Hypothesis*), live trials, and safety flags.
+* **Breast Carcinoma (`MONDO_0004989`)** — Oncology benchmark demonstrating disease-agnostic scalability (101 nodes / 131 edges across `TP53`, `PIK3CA`, `ESR1`, and ChEMBL agents).
 
 ---
 
-## Getting Started
+## Security & Resilience Safeguards
 
-### Prerequisites
+* **Strict Input Validation:** UniProt accessions and ChEMBL IDs (`/^CHEMBL\d+$/`) are validated server-side before outbound requests.
+* **Allowlisted Outbound Hosts:** Structure and API proxies never fetch client-supplied URLs; all requests target fixed, verified HTTPS endpoints (e.g., `*.ebi.ac.uk`, `clinicaltrials.gov`, `reactome.org`) with `X-Content-Type-Options: nosniff` and response size caps.
+* **Non-Blocking Isolation:** Enrichments run with strict timeouts and fail gracefully to `Unavailable` states without blocking core reports or exposing internal error details or secrets.
+* **Cancellable Execution:** Active runs propagate `AbortSignal` across frontend and backend stages, stopping outbound work promptly and preventing stale responses from overwriting state.
 
-- Node.js (a version compatible with the installed Vite and TypeScript dependencies)
-- npm
-- A Google Gemini API key
+---
 
-Optional:
-- NCBI API key for higher PubMed E-utilities request limits.
-
-### 1. Clone the Repository
+## Local Setup
 
 ```bash
-git clone https://github.com/kedarharshita-lang/DrugNovaAIStudio.git
+git clone [https://github.com/kedarharshita-lang/DrugNovaAIStudio.git](https://github.com/kedarharshita-lang/DrugNovaAIStudio.git)
 cd DrugNovaAIStudio
-```
-
-### 2. Install Dependencies
-
-```bash
 npm install
-```
-
-### 3. Configure Environment Variables
-
-Create a `.env` file in the project root using `.env.example` as a template.
-
-```env
-GEMINI_API_KEY=your_gemini_api_key
-
-# Optional model overrides
-GEMINI_MODEL=gemini-helium
-GEMINI_CLASSIFIER_MODEL=gemini-3.5-flash-lite
-
-# Optional: NCBI API key for higher PubMed rate limits
-NCBI_API_KEY=
-
-# Optional: Application URL when deployed
-APP_URL=
-```
-
-Keep API keys private. Do not commit your `.env` file or expose server-side credentials in frontend code.
-
-When running through Google AI Studio, configure the required secrets through the AI Studio environment instead.
-
-### 4. Start the Application
-
-```bash
-npm run dev
-```
-
-The development server starts on the configured local port (3000 by default).
-
-Open:
-
-```text
-http://localhost:3000
-```
-
-### 5. Production Build
-
-To generate the frontend production build:
-
-```bash
-npm run build
-```
-
-To run the TypeScript checks:
-
-```bash
-npm run lint
-```
-
----
-
-## External Data Sources
-
-DrugNova uses publicly accessible biomedical resources:
-
-| Resource | Purpose | Website |
-|---|---|---|
-| Open Targets Platform | Disease associations, targets, pathways, and tractability | https://platform.opentargets.org/ |
-| ChEMBL | Drug molecules, target mechanisms, and indications | https://www.ebi.ac.uk/chembl/ |
-| NCBI PubMed | Biomedical literature and publication metadata | https://pubmed.ncbi.nlm.nih.gov/ |
-| Google Gemini | Evidence interpretation and research synthesis | https://ai.google.dev/ |
-
-Data availability, API response times, and rate limits depend on the external services.
-
-## Limitations and Responsible Use
-
-DrugNova is an early-stage research-support platform. Its outputs are intended to help investigate and prioritize potential drug repurposing hypotheses.
-
-- A documented drug–target interaction does not establish therapeutic efficacy.
-- A target–disease association does not establish that modulating the target will benefit patients.
-- Literature classification and AI-generated synthesis may contain errors and require human review.
-- Missing evidence should not be interpreted as evidence of no biological relationship.
-- Candidate classifications are research-prioritization labels, not validated clinical rankings.
-- DrugNova does not provide medical advice, prescribe treatments, or establish clinical safety or efficacy.
-
-All findings should be independently verified against the original biomedical sources and relevant experimental or clinical evidence.
-
-## Project Status
-
-DrugNova is under active development. The current implementation focuses on an evidence-grounded disease-to-target-to-drug workflow, literature investigation, candidate assessment, and structured AI-assisted synthesis.
-
-Future extensions may explore additional biological prediction and validation tools where they provide a scientifically justified contribution to the workflow.
-
-## License
-
-No license has been specified yet. Unless a license is added to this repository, the source code should not be assumed to be available for unrestricted reuse or redistribution.
-
----
-
-**DrugNova — From disease biology to evidence-backed drug repurposing hypotheses.**
