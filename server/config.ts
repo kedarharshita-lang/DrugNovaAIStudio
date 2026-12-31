@@ -66,13 +66,18 @@ export const config = {
     ncbiApiKey: process.env.NCBI_API_KEY?.trim() || '',
     pubmedToolName: 'DrugNovaResearchPlatform',
   },
-  gemini: {
+    gemini: {
     apiKey: process.env.GEMINI_API_KEY?.trim() || '',
+
+    // Google Cloud Vertex AI configuration
+    projectId: process.env.GOOGLE_CLOUD_PROJECT?.trim() || '',
+    location: process.env.GOOGLE_CLOUD_LOCATION?.trim() || 'global',
+
     model: process.env.GEMINI_MODEL?.trim() || 'gemini-helium',
     classifierModel:
       process.env.GEMINI_CLASSIFIER_MODEL?.trim() || 'gemini-3.5-flash-lite',
     timeoutMs: 45_000,
-  },
+    },
   limits: {
     httpTimeoutMs: 14_000,
     enrichmentTimeoutMs: 9_000,

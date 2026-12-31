@@ -7,8 +7,8 @@
  * guard stripping any citation ID not present in the retrieved run payload.
  */
 
-import { GoogleGenAI } from '@google/genai';
 import { config } from '../config.ts';
+import { getVertexAIClient } from './vertexAIClient.ts';
 import { logger } from '../logger.ts';
 import { formatInteractionLabel } from '../../shared/interactionLabels.ts';
 import {
@@ -24,20 +24,6 @@ import type {
   RepurposingCandidate,
 } from '../../shared/types.ts';
 
-let cachedClient: GoogleGenAI | null = null;
-
-function getGeminiClient(): GoogleGenAI | null {
-  if (!config.gemini.apiKey) {
-    return null;
-  }
-  if (!cachedClient) {
-    cachedClient = new GoogleGenAI({
-      apiKey: config.gemini.apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-  }
-  return cachedClient;
-}
 
 export interface GeminiSynthesisOutput {
   overview: string;
@@ -220,10 +206,10 @@ export async function synthesizeRepurposingEvidence(params: {
   signal?: AbortSignal;
 }): Promise<GeminiSynthesisOutput> {
   throwIfAborted(params.signal);
-  const ai = getGeminiClient();
+  const ai = getVertexAIClient();
   if (!ai) {
     throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Retrieved biological evidence is displayed without AI interpretation.'
+      'GOOGLE_CLOUD_PROJECT is not configured on the server. Retrieved biological evidence is displayed without AI interpretation.'
     );
   }
 

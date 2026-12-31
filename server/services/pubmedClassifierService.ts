@@ -13,8 +13,8 @@
  * hits into direct therapeutic support.
  */
 
-import { GoogleGenAI } from '@google/genai';
 import { config } from '../config.ts';
+import { getVertexAIClient } from './vertexAIClient.ts';
 import { logger } from '../logger.ts';
 import {
   isAbortError,
@@ -45,18 +45,6 @@ const VALID_EVIDENCE_CLASSES = new Set<PubMedEvidenceClass>([
   'off_disease_or_unrelated',
 ]);
 
-let cachedClassifierClient: GoogleGenAI | null = null;
-
-function getClassifierClient(): GoogleGenAI | null {
-  if (!config.gemini.apiKey) return null;
-  if (!cachedClassifierClient) {
-    cachedClassifierClient = new GoogleGenAI({
-      apiKey: config.gemini.apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-  }
-  return cachedClassifierClient;
-}
 
 export interface PubMedClassificationItem {
   /** Unique key per candidate-citation pair: `${moleculeChemblId}:${pmid}` */
@@ -364,7 +352,7 @@ export async function classifyPubMedRecords(params: {
     };
   }
 
-  const ai = getClassifierClient();
+  const ai = getVertexAIClient();
   if (!ai) {
     for (const item of withAbstracts) {
       recordsByKey.set(
@@ -372,7 +360,7 @@ export async function classifyPubMedRecords(params: {
         classifyPubMedRecordDeterministically(
           item,
           params.disease,
-          'Gemini classifier unavailable (API key not configured); deterministic fallback applied. '
+          'Gemini classifier unavailable (Google Cloud project not configured); deterministic fallback applied. '
         )
       );
       fallbackClassifiedCount += 1;
@@ -383,9 +371,9 @@ export async function classifyPubMedRecords(params: {
       fallbackClassifiedCount,
       classifierModelUsed: null,
       warning:
-        'PubMed evidence classification fell back to deterministic rules because GEMINI_API_KEY is not configured.',
-    };
-  }
+        'PubMed evidence classification fell back to deterministic rules because GOOGLE_CLOUD_PROJECT is not configured.',
+  };
+}
 
   const payload = {
     targetDisease: {
