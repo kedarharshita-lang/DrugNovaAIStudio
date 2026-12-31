@@ -23,7 +23,7 @@ export function getVertexAIClient(): GoogleGenAI | null {
   }
 
   cachedClient = new GoogleGenAI({
-    enterprise: true,
+    vertexai: true,
     project: config.gemini.projectId,
     location: config.gemini.location,
   });
